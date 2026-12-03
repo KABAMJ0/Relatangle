@@ -493,7 +493,8 @@ const CSS: &str = r#"
 .status-bar label { opacity: 0.65; }
 .zoom-box { border-radius: 12px; padding: 4px; background: @popover_bg_color; box-shadow: 0 2px 8px alpha(black, 0.3); border: 1px solid alpha(currentColor, 0.1); }
 .zoom-box button { min-width: 34px; }
-.props-panel { background: @sidebar_bg_color; border-left: 1px solid alpha(currentColor, 0.08); }
+.props-card { background: @popover_bg_color; color: @popover_fg_color; border-radius: 12px; border: 1px solid alpha(currentColor, 0.10); box-shadow: 0 4px 16px alpha(black, 0.30), 0 1px 3px alpha(black, 0.20); margin: 6px; }
+.props-head { padding: 6px 6px 6px 14px; }
 .swatch { min-width: 24px; min-height: 24px; padding: 0; border-radius: 999px; border: 2px solid transparent; }
 .swatch.selected { border-color: @view_fg_color; }
 .swatch-0 { background: #3584e4; } .swatch-1 { background: #9141ac; } .swatch-2 { background: #26a269; }
@@ -723,15 +724,44 @@ pub fn build(gapp: &adw::Application, open_file: Option<PathBuf>) {
     props_box.set_margin_bottom(14);
     let props_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(620)
         .width_request(320)
         .child(&props_box)
-        .css_classes(["props-panel"])
         .build();
+    // Floating properties card drawn above the canvas (does not resize it).
+    let props_title = gtk::Label::builder().label("Properties").xalign(0.0).hexpand(true).css_classes(["heading"]).build();
+    let props_close = gtk::Button::builder()
+        .icon_name("window-close-symbolic")
+        .tooltip_text("Close")
+        .css_classes(["flat", "circular"])
+        .valign(gtk::Align::Center)
+        .build();
+    let props_head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    props_head.add_css_class("props-head");
+    props_head.append(&props_title);
+    props_head.append(&props_close);
+    let props_card = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    props_card.add_css_class("props-card");
+    props_card.append(&props_head);
+    props_card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    props_card.append(&props_scroll);
     let props_rev = gtk::Revealer::builder()
-        .transition_type(gtk::RevealerTransitionType::SlideLeft)
-        .child(&props_scroll)
+        .transition_type(gtk::RevealerTransitionType::Crossfade)
+        .transition_duration(150)
+        .child(&props_card)
         .reveal_child(false)
+        .halign(gtk::Align::End)
+        .valign(gtk::Align::Start)
+        .margin_top(12)
+        .margin_end(12)
+        .margin_bottom(64)
         .build();
+    {
+        let r = props_rev.clone();
+        props_close.connect_clicked(move |_| r.set_reveal_child(false));
+    }
+    overlay.add_overlay(&props_rev);
 
     let empty_btn = gtk::Button::builder().label("New Diagram").css_classes(["suggested-action", "pill"]).halign(gtk::Align::Center).build();
     empty_btn.set_action_name(Some("win.new-diagram"));
@@ -749,7 +779,6 @@ pub fn build(gapp: &adw::Application, open_file: Option<PathBuf>) {
 
     let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     hbox.append(&stack);
-    hbox.append(&props_rev);
 
     let status = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
     let snap_chk = gtk::CheckButton::with_label("Snap to grid");
