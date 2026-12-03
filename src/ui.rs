@@ -1,0 +1,3288 @@
+//! GTK4 / libadwaita user interface.
+use crate::examples;
+use crate::layout;
+use crate::model::*;
+use crate::puml;
+use crate::render::{self, *};
+use crate::validate::{self, Severity, Target};
+use adw::prelude::*;
+use gtk::{gdk, gio, glib};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+
+pub const APP_ID: &str = "io.github.kabamj0.Relatangle";
+const OPERATORS: [&str; 12] =
+    ["alt", "opt", "loop", "par", "break", "critical", "neg", "ref", "seq", "strict", "assert", "ignore"];
+
+// ───────────────────────────── state ─────────────────────────────
+
+#[derive(Clone, Debug)]
+enum Drag {
+    None,
+    Pan { vx: f64, vy: f64, moved: bool },
+    Move { items: Vec<(u64, f64, f64)>, changed: bool },
+    Resize { id: u64, w0: f64, h0: f64, changed: bool },
+    Msg { id: u64, y0: f64, changed: bool },
+    Connect { from: u64, y: f64 },
+    Marquee,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hit {
+    None,
+    Resize(u64),
+    ConnectHandle(u64),
+    Node(u64, Part),
+    Edge(u64),
+}
+
+pub struct State {
+    project: Project,
+    active: Option<u64>,
+    sel_nodes: Vec<u64>,
+    sel_edge: Option<u64>,
+    drag: Drag,
+    drag_start: Pt,
+    pointer: Pt,
+    pointer_screen: (f64, f64),
+    connect_mode: bool,
+    connect_kind: Option<EK>,
+    connect_src: Option<(u64, f64)>,
+    snap: bool,
+    file: Option<PathBuf>,
+    dirty: bool,
+    hist: HashMap<u64, (Vec<String>, Vec<String>)>,
+    clipboard: Option<(Vec<Node>, Vec<Edge>)>,
+    prop_pushed: bool,
+    find_idx: usize,
+    autosave_pending: bool,
+    dark: bool,
+    notice: Option<String>,
+}
+
+fn has_connect_handle(n: &Node, dt: DT) -> bool {
+    !(matches!(n.kind, NK::Activation | NK::Fragment) || (dt == DT::Sequence && n.kind.is_lifeline()))
+}
+fn connect_handle_pos(n: &Node) -> Pt {
+    pt(n.x + n.w + 16.0, n.cy())
+}
+fn dist(a: Pt, b: Pt) -> f64 {
+    ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
+}
+
+impl State {
+    fn d(&self) -> Option<&Diagram> {
+        self.project.diagram(self.active?)
+    }
+    fn dm(&mut self) -> Option<&mut Diagram> {
+        let id = self.active?;
+        self.project.diagram_mut(id)
+    }
+    fn zoom(&self) -> f64 {
+        self.d().map_or(1.0, |d| d.view.zoom)
+    }
+    fn to_world(&self, x: f64, y: f64) -> Pt {
+        match self.d() {
+            Some(d) => pt((x - d.view.x) / d.view.zoom, (y - d.view.y) / d.view.zoom),
+            None => pt(x, y),
+        }
+    }
+    fn snapv(&self, v: f64) -> f64 {
+        if self.snap {
+            (v / 10.0).round() * 10.0
+        } else {
+            v
+        }
+    }
+    fn snapshot(&self) -> Option<(u64, String)> {
+        let d = self.d()?;
+        Some((d.id, serde_json::to_string(&(&d.nodes, &d.edges)).ok()?))
+    }
+    fn push_hist(&mut self) {
+        let Some((id, snap)) = self.snapshot() else { return };
+        let h = self.hist.entry(id).or_default();
+        if h.0.last() != Some(&snap) {
+            h.0.push(snap);
+            if h.0.len() > 300 {
+                h.0.remove(0);
+            }
+        }
+        h.1.clear();
+        self.dirty = true;
+    }
+    fn restore(&mut self, s: &str) {
+        if let Ok((nodes, edges)) = serde_json::from_str::<(Vec<Node>, Vec<Edge>)>(s) {
+            if let Some(d) = self.dm() {
+                d.nodes = nodes;
+                d.edges = edges;
+            }
+        }
+        self.sel_nodes.clear();
+        self.sel_edge = None;
+        self.dirty = true;
+    }
+    fn undo(&mut self) -> bool {
+        let Some((id, cur)) = self.snapshot() else { return false };
+        let h = self.hist.entry(id).or_default();
+        let Some(prev) = h.0.pop() else { return false };
+        h.1.push(cur);
+        self.restore(&prev);
+        true
+    }
+    fn redo(&mut self) -> bool {
+        let Some((id, cur)) = self.snapshot() else { return false };
+        let h = self.hist.entry(id).or_default();
+        let Some(next) = h.1.pop() else { return false };
+        h.0.push(cur);
+        self.restore(&next);
+        true
+    }
+
+    fn hit(&self, p: Pt) -> Hit {
+        let Some(d) = self.d() else { return Hit::None };
+        let z = d.view.zoom;
+        let tol = 6.0 / z;
+        if self.sel_nodes.len() == 1 {
+            if let Some(n) = d.node(self.sel_nodes[0]) {
+                if n.kind.resize() != Resize::None && dist(p, pt(n.x + n.w, n.y + n.h)) <= 9.0 / z {
+                    return Hit::Resize(n.id);
+                }
+                if has_connect_handle(n, d.dtype) && dist(p, connect_handle_pos(n)) <= 10.0 / z {
+                    return Hit::ConnectHandle(n.id);
+                }
+            }
+        }
+        let map: HashMap<u64, &Node> = d.nodes.iter().map(|n| (n.id, n)).collect();
+        let (conts, regular, frags) = draw_order(d);
+        for &i in frags.iter().rev() {
+            if let Some(part) = node_hit(&d.nodes[i], p) {
+                return Hit::Node(d.nodes[i].id, part);
+            }
+        }
+        let seq = d.dtype == DT::Sequence;
+        if seq {
+            for e in d.edges.iter().rev().filter(|e| e.kind.is_message()) {
+                if edge_hit(d, e, &map, p, tol) {
+                    return Hit::Edge(e.id);
+                }
+            }
+        }
+        // lifeline lines are thin targets: test other nodes first
+        let mut line_hit = None;
+        for &i in regular.iter().rev() {
+            match node_hit(&d.nodes[i], p) {
+                Some(Part::Line) => {
+                    if line_hit.is_none() {
+                        line_hit = Some(Hit::Node(d.nodes[i].id, Part::Line))
+                    }
+                }
+                Some(part) => return Hit::Node(d.nodes[i].id, part),
+                None => {}
+            }
+        }
+        for e in d.edges.iter().rev().filter(|e| !(seq && e.kind.is_message())) {
+            if edge_hit(d, e, &map, p, tol) {
+                return Hit::Edge(e.id);
+            }
+        }
+        if let Some(h) = line_hit {
+            return h;
+        }
+        for &i in conts.iter().rev() {
+            if let Some(part) = node_hit(&d.nodes[i], p) {
+                return Hit::Node(d.nodes[i].id, part);
+            }
+        }
+        Hit::None
+    }
+
+    fn node_at(&self, p: Pt, exclude: u64) -> Option<u64> {
+        let d = self.d()?;
+        let (conts, regular, frags) = draw_order(d);
+        for &i in frags.iter().rev().chain(regular.iter().rev()).chain(conts.iter().rev()) {
+            let n = &d.nodes[i];
+            if n.id != exclude && node_hit(n, p).is_some() {
+                return Some(n.id);
+            }
+        }
+        // allow dropping back on the source itself (self loops)
+        d.nodes.iter().find(|n| n.id == exclude && node_hit(n, p).is_some()).map(|n| n.id)
+    }
+
+    fn select_only(&mut self, id: u64) {
+        self.sel_nodes = vec![id];
+        self.sel_edge = None;
+    }
+
+    fn add_node(&mut self, kind: NK, cx: f64, cy: f64) -> Option<u64> {
+        self.push_hist();
+        let id = self.project.gen_id();
+        let mut n = Node::new(kind, id, 0.0, 0.0);
+        layout_node(&mut n);
+        n.x = self.snapv(cx - n.w / 2.0);
+        n.y = self.snapv(cy - n.h / 2.0);
+        let d = self.dm()?;
+        if kind == NK::Activation {
+            snap_activation(d, &mut n);
+        }
+        if kind.is_lifeline() {
+            // line lifelines up with existing ones
+            if let Some(l) = d.nodes.iter().find(|m| m.kind.is_lifeline()) {
+                n.y = l.y;
+            }
+        }
+        d.nodes.push(n);
+        self.select_only(id);
+        Some(id)
+    }
+
+    fn create_edge(&mut self, a: u64, b: u64, y: f64) -> Option<u64> {
+        let d = self.d()?;
+        let dt = d.dtype;
+        let (na, nb) = (d.node(a)?.kind, d.node(b)?.kind);
+        let mut kind = self.connect_kind.unwrap_or(dt.default_edge());
+        if !dt.edges().contains(&kind) {
+            kind = dt.default_edge();
+        }
+        if na == NK::Note || nb == NK::Note {
+            kind = EK::Anchor;
+        }
+        if dt == DT::Sequence && kind.is_message() && !(na.is_lifeline() && nb.is_lifeline()) {
+            if na.is_lifeline() || nb.is_lifeline() || na == NK::Activation || nb == NK::Activation {
+                // activation boxes connect via their lifeline
+            }
+        }
+        // resolve activations to their lifelines in sequence diagrams
+        let resolve = |id: u64| -> u64 {
+            let Some(n) = d.node(id) else { return id };
+            if n.kind == NK::Activation {
+                if let Some(l) = d.nodes.iter().find(|l| l.kind.is_lifeline() && (l.cx() - n.cx()).abs() < 4.0) {
+                    return l.id;
+                }
+            }
+            id
+        };
+        let (a, b) = if dt == DT::Sequence { (resolve(a), resolve(b)) } else { (a, b) };
+        let (ka, kb) = (d.node(a)?.kind, d.node(b)?.kind);
+        if let Err(reason) = validate::edge_rule(dt, kind, ka, kb, a == b) {
+            // pick the first relationship that UML allows between these elements
+            let preferred: &[EK] = match kind {
+                EK::Generalization => &[EK::Realization],
+                EK::Realization => &[EK::Generalization, EK::Connector, EK::Usage],
+                EK::Include | EK::Extend => &[EK::Association, EK::Generalization],
+                EK::Association => &[EK::Generalization, EK::Include],
+                EK::Deploy => &[EK::Manifest, EK::CommPath],
+                _ => &[],
+            };
+            let alt = preferred
+                .iter()
+                .chain(dt.edges().iter())
+                .copied()
+                .filter(|k| dt.edges().contains(k))
+                .find(|k| validate::edge_rule(dt, *k, ka, kb, a == b).is_ok());
+            match alt {
+                Some(k) => {
+                    self.notice = Some(format!("{} — using {} instead", reason, k.label()));
+                    kind = k;
+                }
+                None => {
+                    self.notice = Some(format!("Not allowed in UML: {}", reason));
+                    return None;
+                }
+            }
+        }
+        let seq_msg = dt == DT::Sequence && kind.is_message();
+        let ortho = dt.ortho();
+        let y = self.snapv(y);
+        self.push_hist();
+        let id = self.project.gen_id();
+        let label = match kind {
+            EK::Sync | EK::Async => "message()".to_string(),
+            _ => String::new(),
+        };
+        let e = Edge {
+            id,
+            kind,
+            from: a,
+            to: b,
+            label,
+            src_mult: String::new(),
+            tgt_mult: String::new(),
+            ortho,
+            y: if seq_msg && kind != EK::Anchor { Some(y) } else { None },
+        };
+        self.dm()?.edges.push(e);
+        self.sel_nodes.clear();
+        self.sel_edge = Some(id);
+        Some(id)
+    }
+
+    fn start_move(&mut self) {
+        let Some(d) = self.d() else { return };
+        let mut ids: Vec<u64> = self.sel_nodes.clone();
+        for &id in &self.sel_nodes {
+            let Some(n) = d.node(id) else { continue };
+            if n.kind.container() && n.kind != NK::Fragment {
+                for m in &d.nodes {
+                    if m.id != n.id && m.inside(n) && !ids.contains(&m.id) {
+                        ids.push(m.id);
+                    }
+                }
+            }
+            if n.kind.is_lifeline() {
+                for m in &d.nodes {
+                    if m.kind == NK::Activation && (m.cx() - n.cx()).abs() < 4.0 && !ids.contains(&m.id) {
+                        ids.push(m.id);
+                    }
+                }
+            }
+        }
+        let items = ids.iter().filter_map(|id| d.node(*id).map(|n| (n.id, n.x, n.y))).collect();
+        self.drag = Drag::Move { items, changed: false };
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        if self.sel_nodes.is_empty() && self.sel_edge.is_none() {
+            return false;
+        }
+        self.push_hist();
+        let nodes = std::mem::take(&mut self.sel_nodes);
+        let edge = self.sel_edge.take();
+        if let Some(d) = self.dm() {
+            d.nodes.retain(|n| !nodes.contains(&n.id));
+            d.edges.retain(|e| Some(e.id) != edge && !nodes.contains(&e.from) && !nodes.contains(&e.to));
+        }
+        true
+    }
+
+    fn copy(&mut self) {
+        let Some(d) = self.d() else { return };
+        let nodes: Vec<Node> = d.nodes.iter().filter(|n| self.sel_nodes.contains(&n.id)).cloned().collect();
+        let edges: Vec<Edge> = d
+            .edges
+            .iter()
+            .filter(|e| self.sel_nodes.contains(&e.from) && self.sel_nodes.contains(&e.to))
+            .cloned()
+            .collect();
+        if !nodes.is_empty() {
+            self.clipboard = Some((nodes, edges));
+        }
+    }
+
+    fn paste(&mut self) {
+        let Some((nodes, edges)) = self.clipboard.clone() else { return };
+        self.push_hist();
+        let mut map = HashMap::new();
+        let mut new_nodes = vec![];
+        for mut n in nodes {
+            let id = self.project.gen_id();
+            map.insert(n.id, id);
+            n.id = id;
+            n.x += 30.0;
+            n.y += 30.0;
+            new_nodes.push(n);
+        }
+        let mut new_edges = vec![];
+        for mut e in edges {
+            e.id = self.project.gen_id();
+            e.from = map[&e.from];
+            e.to = map[&e.to];
+            if let Some(y) = e.y.as_mut() {
+                *y += 30.0;
+            }
+            new_edges.push(e);
+        }
+        self.sel_nodes = new_nodes.iter().map(|n| n.id).collect();
+        self.sel_edge = None;
+        // shift clipboard so repeated pastes cascade
+        if let Some((cn, ce)) = self.clipboard.as_mut() {
+            for n in cn.iter_mut() {
+                n.x += 30.0;
+                n.y += 30.0;
+            }
+            for e in ce.iter_mut() {
+                if let Some(y) = e.y.as_mut() {
+                    *y += 30.0;
+                }
+            }
+        }
+        if let Some(d) = self.dm() {
+            d.nodes.extend(new_nodes);
+            d.edges.extend(new_edges);
+        }
+    }
+}
+
+fn snap_activation(d: &Diagram, n: &mut Node) {
+    if let Some(l) = d
+        .nodes
+        .iter()
+        .filter(|l| l.kind.is_lifeline())
+        .min_by(|a, b| (a.cx() - n.cx()).abs().partial_cmp(&(b.cx() - n.cx()).abs()).unwrap())
+    {
+        if (l.cx() - n.cx()).abs() < 80.0 {
+            n.x = l.cx() - n.w / 2.0;
+        }
+    }
+}
+
+// ───────────────────────────── app ─────────────────────────────
+
+pub struct App {
+    st: RefCell<State>,
+    gapp: adw::Application,
+    window: adw::ApplicationWindow,
+    tab_view: adw::TabView,
+    canvases: RefCell<HashMap<u64, gtk::DrawingArea>>,
+    stack: gtk::Stack,
+    overlay: gtk::Overlay,
+    diagram_list: gtk::ListBox,
+    list_ids: RefCell<Vec<u64>>,
+    palette: gtk::ListBox,
+    side_title: adw::WindowTitle,
+    title: adw::WindowTitle,
+    status: gtk::Label,
+    zoom_label: gtk::Button,
+    props_box: gtk::Box,
+    props_rev: gtk::Revealer,
+    toast: adw::ToastOverlay,
+    connect_btn: gtk::ToggleButton,
+    edge_dd: gtk::DropDown,
+    add_btn: gtk::MenuButton,
+    filter: gtk::SearchEntry,
+    type_filter: gtk::DropDown,
+    find: gtk::SearchEntry,
+    ctx_menu: gtk::PopoverMenu,
+    focus_target: RefCell<Option<gtk::Widget>>,
+    suppress: Cell<bool>,
+}
+type A = Rc<App>;
+
+fn autosave_path() -> PathBuf {
+    glib::user_data_dir().join("relatangle").join("autosave.json")
+}
+
+fn load_autosave() -> Option<(Project, Option<PathBuf>)> {
+    let s = std::fs::read_to_string(autosave_path()).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&s).ok()?;
+    let mut p: Project = serde_json::from_value(v.get("project")?.clone()).ok()?;
+    p.fix_ids();
+    let file = v.get("file").and_then(|f| f.as_str()).map(PathBuf::from);
+    Some((p, file))
+}
+
+fn default_project() -> Project {
+    let mut p = Project::new("My UML Project");
+    let d = examples::new_diagram(&mut p, DT::Class, "Domain Model", true);
+    p.diagrams.push(d);
+    let d = examples::new_diagram(&mut p, DT::Sequence, "Login Sequence", true);
+    p.diagrams.push(d);
+    let d = examples::new_diagram(&mut p, DT::Activity, "Order Process", true);
+    p.diagrams.push(d);
+    p
+}
+
+const CSS: &str = r#"
+.sidebar-section { font-weight: 800; font-size: 0.78em; letter-spacing: 0.06em; opacity: 0.55; margin: 14px 18px 4px 18px; }
+.count-label { font-size: 0.85em; opacity: 0.5; font-feature-settings: "tnum"; }
+.canvas-toolbar { padding: 6px 10px; border-bottom: 1px solid alpha(currentColor, 0.08); background: alpha(@window_bg_color, 0.6); }
+.status-bar { padding: 3px 14px; font-size: 0.85em; border-top: 1px solid alpha(currentColor, 0.08); }
+.status-bar label { opacity: 0.65; }
+.zoom-box { border-radius: 12px; padding: 4px; background: @popover_bg_color; box-shadow: 0 2px 8px alpha(black, 0.3); border: 1px solid alpha(currentColor, 0.1); }
+.zoom-box button { min-width: 34px; }
+.props-panel { background: @sidebar_bg_color; border-left: 1px solid alpha(currentColor, 0.08); }
+.swatch { min-width: 24px; min-height: 24px; padding: 0; border-radius: 999px; border: 2px solid transparent; }
+.swatch.selected { border-color: @view_fg_color; }
+.swatch-0 { background: #3584e4; } .swatch-1 { background: #9141ac; } .swatch-2 { background: #26a269; }
+.swatch-3 { background: #e66100; } .swatch-4 { background: #e01b24; } .swatch-5 { background: #2190a4; }
+.swatch-6 { background: #c061cb; } .swatch-7 { background: #77767b; }
+.type-card { padding: 12px; border-radius: 12px; }
+.type-card-title { font-weight: 700; }
+.code-view { font-family: monospace; padding: 12px; }
+.new-diagram-btn { margin: 10px 12px 12px 12px; padding: 10px; font-weight: 700; }
+.palette-row { padding: 4px 6px; }
+"#;
+
+pub fn build(gapp: &adw::Application, open_file: Option<PathBuf>) {
+    if let Some(w) = gapp.active_window() {
+        w.present();
+        return;
+    }
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(CSS);
+    gtk::style_context_add_provider_for_display(
+        &gdk::Display::default().expect("display"),
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+    let sm = adw::StyleManager::default();
+    sm.set_color_scheme(adw::ColorScheme::PreferDark);
+
+    // ── sidebar ──
+    let side_title = adw::WindowTitle::new("Relatangle", "");
+    let side_header = adw::HeaderBar::builder().show_end_title_buttons(false).title_widget(&side_title).build();
+    let rename_proj = gtk::Button::builder().icon_name("document-edit-symbolic").tooltip_text("Rename project").build();
+    rename_proj.set_action_name(Some("win.rename-project"));
+    side_header.pack_end(&rename_proj);
+
+    let mut types: Vec<&str> = vec!["All diagram types"];
+    types.extend(ALL_DT.iter().map(|d| d.label()));
+    let type_filter = gtk::DropDown::from_strings(&types);
+    type_filter.set_hexpand(true);
+    let new_small = gtk::Button::builder().icon_name("list-add-symbolic").tooltip_text("New diagram (Ctrl+N)").build();
+    new_small.set_action_name(Some("win.new-diagram"));
+    let row1 = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    row1.append(&type_filter);
+    row1.append(&new_small);
+    let filter = gtk::SearchEntry::builder().placeholder_text("Filter diagrams…").build();
+
+    let diagram_list = gtk::ListBox::new();
+    diagram_list.add_css_class("navigation-sidebar");
+    let palette = gtk::ListBox::new();
+    palette.add_css_class("navigation-sidebar");
+    palette.set_selection_mode(gtk::SelectionMode::None);
+
+    let side_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let top = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    top.set_margin_start(12);
+    top.set_margin_end(12);
+    top.set_margin_top(6);
+    top.set_margin_bottom(4);
+    top.append(&row1);
+    top.append(&filter);
+    side_box.append(&top);
+    let lbl = gtk::Label::builder().label("DIAGRAMS").xalign(0.0).css_classes(["sidebar-section"]).build();
+    side_box.append(&lbl);
+    let sc1 = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&diagram_list)
+        .build();
+    side_box.append(&sc1);
+    let lbl = gtk::Label::builder().label("ELEMENTS").xalign(0.0).css_classes(["sidebar-section"]).build();
+    side_box.append(&lbl);
+    let sc2 = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&palette)
+        .build();
+    side_box.append(&sc2);
+    let new_btn = gtk::Button::builder()
+        .child(&adw::ButtonContent::builder().icon_name("view-grid-symbolic").label("New Diagram").build())
+        .css_classes(["suggested-action", "pill", "new-diagram-btn"])
+        .build();
+    new_btn.set_action_name(Some("win.new-diagram"));
+
+    let side_tv = adw::ToolbarView::new();
+    side_tv.add_top_bar(&side_header);
+    side_tv.set_content(Some(&side_box));
+    side_tv.add_bottom_bar(&new_btn);
+
+    // ── content header ──
+    let title = adw::WindowTitle::new("Relatangle", "");
+    let header = adw::HeaderBar::builder().title_widget(&title).build();
+    let side_toggle = gtk::ToggleButton::builder().icon_name("sidebar-show-symbolic").tooltip_text("Toggle sidebar (F9)").build();
+    header.pack_start(&side_toggle);
+    let nd = gtk::Button::builder().icon_name("tab-new-symbolic").tooltip_text("New diagram (Ctrl+N)").build();
+    nd.set_action_name(Some("win.new-diagram"));
+    header.pack_start(&nd);
+
+    let main_menu = gio::Menu::new();
+    let s1 = gio::Menu::new();
+    s1.append(Some("New Project"), Some("win.new-project"));
+    s1.append(Some("Open…"), Some("win.open"));
+    s1.append(Some("Save"), Some("win.save"));
+    s1.append(Some("Save As…"), Some("win.save-as"));
+    main_menu.append_section(None, &s1);
+    let s2 = gio::Menu::new();
+    s2.append(Some("Toggle Light / Dark"), Some("win.toggle-theme"));
+    s2.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
+    s2.append(Some("About Relatangle"), Some("win.about"));
+    main_menu.append_section(None, &s2);
+    let menu_btn = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&main_menu).tooltip_text("Main menu").build();
+    header.pack_end(&menu_btn);
+    let save_btn = gtk::Button::builder().icon_name("document-save-symbolic").tooltip_text("Save (Ctrl+S)").build();
+    save_btn.set_action_name(Some("win.save"));
+    header.pack_end(&save_btn);
+
+    // ── tab bar + toolbar ──
+    let tab_view = adw::TabView::new();
+    let tab_bar = adw::TabBar::builder().view(&tab_view).autohide(false).build();
+
+    let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    toolbar.add_css_class("canvas-toolbar");
+    let add_btn = gtk::MenuButton::builder()
+        .child(&adw::ButtonContent::builder().icon_name("list-add-symbolic").label("Element").build())
+        .tooltip_text("Add element")
+        .css_classes(["flat"])
+        .build();
+    toolbar.append(&add_btn);
+    let connect_btn = gtk::ToggleButton::builder()
+        .child(&adw::ButtonContent::builder().icon_name("network-transmit-symbolic").label("Relationship").build())
+        .tooltip_text("Relationship mode: click a source, then a target (R)")
+        .css_classes(["flat"])
+        .build();
+    toolbar.append(&connect_btn);
+    let edge_dd = gtk::DropDown::from_strings(&["Association"]);
+    edge_dd.set_tooltip_text(Some("Relationship type for new connections"));
+    edge_dd.add_css_class("flat");
+    toolbar.append(&edge_dd);
+    toolbar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+    for (icon, action, tip) in [
+        ("edit-undo-symbolic", "win.undo", "Undo (Ctrl+Z)"),
+        ("edit-redo-symbolic", "win.redo", "Redo (Ctrl+Shift+Z)"),
+    ] {
+        let b = gtk::Button::builder().icon_name(icon).tooltip_text(tip).css_classes(["flat"]).build();
+        b.set_action_name(Some(action));
+        toolbar.append(&b);
+    }
+    toolbar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+    let al = gtk::Button::builder()
+        .child(&adw::ButtonContent::builder().icon_name("view-grid-symbolic").label("Auto Layout").build())
+        .tooltip_text("Arrange elements automatically (Ctrl+L)")
+        .css_classes(["flat"])
+        .build();
+    al.set_action_name(Some("win.auto-layout"));
+    toolbar.append(&al);
+    let vb = gtk::Button::builder()
+        .child(&adw::ButtonContent::builder().icon_name("emblem-ok-symbolic").label("Validate").build())
+        .tooltip_text("Check the diagram against UML rules (Ctrl+K)")
+        .css_classes(["flat"])
+        .build();
+    vb.set_action_name(Some("win.validate"));
+    toolbar.append(&vb);
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    toolbar.append(&spacer);
+    let find = gtk::SearchEntry::builder().placeholder_text("Find element…").width_chars(22).build();
+    toolbar.append(&find);
+    let pu = gtk::Button::builder()
+        .child(&adw::ButtonContent::builder().icon_name("text-x-generic-symbolic").label("PlantUML").build())
+        .tooltip_text("Show PlantUML source")
+        .css_classes(["flat"])
+        .build();
+    pu.set_action_name(Some("win.plantuml"));
+    toolbar.append(&pu);
+    let export_menu = gio::Menu::new();
+    export_menu.append(Some("PNG image"), Some("win.export-png"));
+    export_menu.append(Some("PNG image (light)"), Some("win.export-png-light"));
+    export_menu.append(Some("SVG image"), Some("win.export-svg"));
+    export_menu.append(Some("SVG image (light)"), Some("win.export-svg-light"));
+    export_menu.append(Some("PlantUML file (.puml)"), Some("win.export-puml"));
+    let export_btn = gtk::MenuButton::builder()
+        .child(&adw::ButtonContent::builder().icon_name("image-x-generic-symbolic").label("Export").build())
+        .menu_model(&export_menu)
+        .css_classes(["flat"])
+        .build();
+    toolbar.append(&export_btn);
+
+    // ── canvas area ──
+    let overlay = gtk::Overlay::new();
+    overlay.set_child(Some(&tab_view));
+    let zoom_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    zoom_box.add_css_class("zoom-box");
+    zoom_box.set_halign(gtk::Align::End);
+    zoom_box.set_valign(gtk::Align::End);
+    zoom_box.set_margin_end(18);
+    zoom_box.set_margin_bottom(18);
+    let zo = gtk::Button::builder().icon_name("zoom-out-symbolic").css_classes(["flat"]).tooltip_text("Zoom out (Ctrl+-)").build();
+    zo.set_action_name(Some("win.zoom-out"));
+    let zoom_label = gtk::Button::builder().label("100%").css_classes(["flat"]).tooltip_text("Reset zoom").build();
+    zoom_label.set_action_name(Some("win.zoom-reset"));
+    let zi = gtk::Button::builder().icon_name("zoom-in-symbolic").css_classes(["flat"]).tooltip_text("Zoom in (Ctrl++)").build();
+    zi.set_action_name(Some("win.zoom-in"));
+    let zf = gtk::Button::builder().icon_name("zoom-fit-best-symbolic").css_classes(["flat"]).tooltip_text("Fit to window (Ctrl+0)").build();
+    zf.set_action_name(Some("win.zoom-fit"));
+    zoom_box.append(&zo);
+    zoom_box.append(&zoom_label);
+    zoom_box.append(&zi);
+    zoom_box.append(&zf);
+    overlay.add_overlay(&zoom_box);
+
+    let ctx = gio::Menu::new();
+    let c1 = gio::Menu::new();
+    c1.append(Some("Duplicate"), Some("win.duplicate"));
+    c1.append(Some("Bring to Front"), Some("win.raise"));
+    c1.append(Some("Send to Back"), Some("win.lower"));
+    ctx.append_section(None, &c1);
+    let c2 = gio::Menu::new();
+    c2.append(Some("Delete"), Some("win.delete"));
+    ctx.append_section(None, &c2);
+    let ctx_menu = gtk::PopoverMenu::from_model(Some(&ctx));
+    ctx_menu.set_parent(&overlay);
+    ctx_menu.set_has_arrow(false);
+    ctx_menu.set_halign(gtk::Align::Start);
+
+    let props_box = gtk::Box::new(gtk::Orientation::Vertical, 14);
+    props_box.set_margin_start(14);
+    props_box.set_margin_end(14);
+    props_box.set_margin_top(14);
+    props_box.set_margin_bottom(14);
+    let props_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .width_request(320)
+        .child(&props_box)
+        .css_classes(["props-panel"])
+        .build();
+    let props_rev = gtk::Revealer::builder()
+        .transition_type(gtk::RevealerTransitionType::SlideLeft)
+        .child(&props_scroll)
+        .reveal_child(false)
+        .build();
+
+    let empty_btn = gtk::Button::builder().label("New Diagram").css_classes(["suggested-action", "pill"]).halign(gtk::Align::Center).build();
+    empty_btn.set_action_name(Some("win.new-diagram"));
+    let empty = adw::StatusPage::builder()
+        .icon_name("view-grid-symbolic")
+        .title("No Diagram Open")
+        .description("Pick a diagram from the sidebar or create a new one")
+        .child(&empty_btn)
+        .build();
+    let stack = gtk::Stack::new();
+    stack.add_named(&overlay, Some("canvas"));
+    stack.add_named(&empty, Some("empty"));
+    stack.set_hexpand(true);
+    stack.set_vexpand(true);
+
+    let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    hbox.append(&stack);
+    hbox.append(&props_rev);
+
+    let status = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
+    let snap_chk = gtk::CheckButton::with_label("Snap to grid");
+    snap_chk.set_active(true);
+    let status_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    status_bar.add_css_class("status-bar");
+    status_bar.append(&status);
+    status_bar.append(&snap_chk);
+
+    let content_tv = adw::ToolbarView::new();
+    content_tv.add_top_bar(&header);
+    content_tv.add_top_bar(&tab_bar);
+    content_tv.add_top_bar(&toolbar);
+    content_tv.set_content(Some(&hbox));
+    content_tv.add_bottom_bar(&status_bar);
+    let toast = adw::ToastOverlay::new();
+    toast.set_child(Some(&content_tv));
+
+    let split = adw::OverlaySplitView::builder()
+        .sidebar(&side_tv)
+        .content(&toast)
+        .min_sidebar_width(250.0)
+        .max_sidebar_width(320.0)
+        .build();
+    split.bind_property("show-sidebar", &side_toggle, "active").bidirectional().sync_create().build();
+
+    let window = adw::ApplicationWindow::builder()
+        .application(gapp)
+        .title("Relatangle")
+        .icon_name(APP_ID)
+        .default_width(1440)
+        .default_height(900)
+        .width_request(720)
+        .height_request(480)
+        .content(&split)
+        .build();
+    let bp = adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 860sp").unwrap());
+    bp.add_setter(&split, "collapsed", Some(&true.to_value()));
+    window.add_breakpoint(bp);
+
+    // ── state ──
+    let (project, file) = match open_file.as_ref().and_then(|p| read_project(p).ok().map(|pr| (pr, Some(p.clone())))) {
+        Some(x) => x,
+        None => load_autosave().unwrap_or_else(|| (default_project(), None)),
+    };
+    let st = State {
+        project,
+        active: None,
+        sel_nodes: vec![],
+        sel_edge: None,
+        drag: Drag::None,
+        drag_start: pt(0.0, 0.0),
+        pointer: pt(0.0, 0.0),
+        pointer_screen: (0.0, 0.0),
+        connect_mode: false,
+        connect_kind: None,
+        connect_src: None,
+        snap: true,
+        file,
+        dirty: false,
+        hist: HashMap::new(),
+        clipboard: None,
+        prop_pushed: false,
+        find_idx: 0,
+        autosave_pending: false,
+        dark: sm.is_dark(),
+        notice: None,
+    };
+
+    let app: A = Rc::new(App {
+        st: RefCell::new(st),
+        gapp: gapp.clone(),
+        window: window.clone(),
+        tab_view: tab_view.clone(),
+        canvases: RefCell::new(HashMap::new()),
+        stack,
+        overlay,
+        diagram_list,
+        list_ids: RefCell::new(vec![]),
+        palette,
+        side_title,
+        title,
+        status,
+        zoom_label,
+        props_box,
+        props_rev,
+        toast,
+        connect_btn,
+        edge_dd,
+        add_btn,
+        filter,
+        type_filter,
+        find,
+        ctx_menu,
+        focus_target: RefCell::new(None),
+        suppress: Cell::new(false),
+    });
+
+    setup_actions(&app);
+    connect_signals(&app, &snap_chk);
+
+    {
+        let a = app.clone();
+        sm.connect_dark_notify(move |sm| {
+            a.st.borrow_mut().dark = sm.is_dark();
+            refresh_sidebar(&a);
+            rebuild_palette(&a);
+            redraw(&a);
+        });
+    }
+
+    let first = app.st.borrow().project.diagrams.first().map(|d| d.id);
+    on_active_changed(&app);
+    if let Some(id) = first {
+        open_diagram(&app, id);
+    }
+    window.present();
+}
+
+fn read_project(p: &std::path::Path) -> Result<Project, String> {
+    let s = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
+    let mut pr: Project = serde_json::from_str(&s).map_err(|e| e.to_string())?;
+    pr.fix_ids();
+    Ok(pr)
+}
+
+// ───────────────────────────── refresh helpers ─────────────────────────────
+
+fn toast(app: &A, msg: &str) {
+    app.toast.add_toast(adw::Toast::builder().title(msg).timeout(2).build());
+}
+
+fn active_area(app: &A) -> Option<gtk::DrawingArea> {
+    let id = app.st.borrow().active?;
+    app.canvases.borrow().get(&id).cloned()
+}
+
+fn redraw(app: &A) {
+    let notice = app.st.borrow_mut().notice.take();
+    if let Some(n) = notice {
+        toast(app, &n);
+    }
+    if let Some(a) = active_area(app) {
+        a.queue_draw();
+    }
+    let st = app.st.borrow();
+    if let Some(d) = st.d() {
+        let rel = d.edges.len();
+        let mode = if st.connect_mode {
+            if st.connect_src.is_some() {
+                "Relationship mode · click the target element · Esc to cancel".to_string()
+            } else {
+                "Relationship mode · click the source element · Esc to cancel".to_string()
+            }
+        } else {
+            "Drag to pan · Ctrl+scroll to zoom · Shift+drag to select · Double-click to add/edit".to_string()
+        };
+        app.status.set_text(&format!(
+            "{} element{}  ·  {} relationship{}  ·  {}",
+            d.nodes.len(),
+            if d.nodes.len() == 1 { "" } else { "s" },
+            rel,
+            if rel == 1 { "" } else { "s" },
+            mode
+        ));
+        app.zoom_label.set_label(&format!("{}%", (d.view.zoom * 100.0).round()));
+    } else {
+        app.status.set_text("No diagram open");
+    }
+}
+
+fn mark_changed(app: &A) {
+    {
+        let mut st = app.st.borrow_mut();
+        st.dirty = true;
+        if st.autosave_pending {
+            drop(st);
+            refresh_headers(app);
+            return;
+        }
+        st.autosave_pending = true;
+    }
+    let a = app.clone();
+    glib::timeout_add_local_once(Duration::from_millis(800), move || {
+        autosave(&a);
+    });
+    refresh_headers(app);
+}
+
+fn autosave(app: &A) {
+    let mut st = app.st.borrow_mut();
+    st.autosave_pending = false;
+    let v = serde_json::json!({ "project": &st.project, "file": st.file.as_ref().map(|p| p.to_string_lossy().to_string()) });
+    let path = autosave_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, serde_json::to_string(&v).unwrap_or_default());
+}
+
+fn refresh_headers(app: &A) {
+    let st = app.st.borrow();
+    let n = st.project.diagrams.len();
+    let file = st
+        .file
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_else(|| "not saved yet".into());
+    app.side_title.set_title(&st.project.name);
+    app.side_title.set_subtitle(&format!(
+        "{} diagram{} · {}{}",
+        n,
+        if n == 1 { "" } else { "s" },
+        file,
+        if st.dirty && st.file.is_some() { " •" } else { "" }
+    ));
+    if let Some(d) = st.d() {
+        app.title.set_title(&d.name);
+        app.title.set_subtitle(&format!("{} · {}", st.project.name, d.dtype.label()));
+        app.window.set_title(Some(&format!("{} — Relatangle", d.name)));
+    } else {
+        app.title.set_title("Relatangle");
+        app.title.set_subtitle(&st.project.name);
+        app.window.set_title(Some("Relatangle"));
+    }
+    // tab titles
+    for (id, area) in app.canvases.borrow().iter() {
+        if let Some(d) = st.project.diagram(*id) {
+            let page = app.tab_view.page(area);
+            if page.title() != d.name {
+                page.set_title(&d.name);
+            }
+        }
+    }
+}
+
+fn paint_icon(cr: &gtk::cairo::Context, kind: NK, w: f64, h: f64) {
+    let dark = adw::StyleManager::default().is_dark();
+    let mut n = Node::new(kind, 0, 0.0, 0.0);
+    match kind {
+        NK::Lifeline | NK::ActorLifeline => n.h = 150.0,
+        NK::Swimlane => {
+            n.w = 120.0;
+            n.h = 160.0
+        }
+        NK::Boundary | NK::Package | NK::Structured | NK::CompositeState | NK::DeployNode | NK::Device | NK::ExecEnv => {
+            n.w = 160.0;
+            n.h = 120.0
+        }
+        NK::Fragment => {
+            n.w = 160.0;
+            n.h = 110.0
+        }
+        NK::Bar => {
+            n.w = 90.0;
+            n.h = 12.0
+        }
+        NK::Activation => n.h = 60.0,
+        NK::Timeline => {
+            n.w = 320.0;
+            n.h = 140.0
+        }
+        _ => {}
+    }
+    layout_node(&mut n);
+    let s = ((w - 2.0) / n.w).min((h - 2.0) / n.h).min(1.0);
+    cr.translate((w - n.w * s) / 2.0, (h - n.h * s) / 2.0);
+    cr.scale(s, s);
+    let p = Paint { t: if dark { Theme::dark() } else { Theme::light() }, icon: true, sel_edge: None };
+    draw_node(cr, &p, &n);
+}
+
+fn icon_widget(kind: NK, w: i32, h: i32) -> gtk::DrawingArea {
+    let a = gtk::DrawingArea::builder().content_width(w).content_height(h).valign(gtk::Align::Center).build();
+    a.set_draw_func(move |_, cr, w, h| paint_icon(cr, kind, w as f64, h as f64));
+    a
+}
+
+fn refresh_sidebar(app: &A) {
+    refresh_headers(app);
+    app.suppress.set(true);
+    app.diagram_list.remove_all();
+    let mut ids = vec![];
+    let st = app.st.borrow();
+    let q = app.filter.text().to_lowercase();
+    let tf = app.type_filter.selected() as usize;
+    let mut active_row = None;
+    for d in &st.project.diagrams {
+        if !q.is_empty() && !d.name.to_lowercase().contains(&q) {
+            continue;
+        }
+        if tf > 0 && ALL_DT[tf - 1] != d.dtype {
+            continue;
+        }
+        let row = gtk::ListBoxRow::new();
+        let bx = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        bx.set_margin_top(2);
+        bx.set_margin_bottom(2);
+        bx.append(&icon_widget(d.dtype.icon_kind(), 26, 20));
+        let v = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        v.set_hexpand(true);
+        v.append(&gtk::Label::builder().label(&d.name).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build());
+        v.append(
+            &gtk::Label::builder()
+                .label(d.dtype.short())
+                .xalign(0.0)
+                .css_classes(["count-label"])
+                .build(),
+        );
+        bx.append(&v);
+        bx.append(&gtk::Label::builder().label(&format!("{}", d.nodes.len())).css_classes(["count-label"]).tooltip_text("Elements").build());
+        let m = gio::Menu::new();
+        m.append(Some("Rename…"), Some(&format!("win.rename-diagram::{}", d.id)));
+        m.append(Some("Duplicate"), Some(&format!("win.duplicate-diagram::{}", d.id)));
+        m.append(Some("Delete"), Some(&format!("win.delete-diagram::{}", d.id)));
+        let mb = gtk::MenuButton::builder().icon_name("view-more-symbolic").menu_model(&m).css_classes(["flat"]).valign(gtk::Align::Center).build();
+        bx.append(&mb);
+        row.set_child(Some(&bx));
+        app.diagram_list.append(&row);
+        if st.active == Some(d.id) {
+            active_row = Some(row.clone());
+        }
+        ids.push(d.id);
+    }
+    drop(st);
+    *app.list_ids.borrow_mut() = ids;
+    if let Some(r) = active_row {
+        app.diagram_list.select_row(Some(&r));
+    } else {
+        app.diagram_list.unselect_all();
+    }
+    app.suppress.set(false);
+}
+
+fn rebuild_palette(app: &A) {
+    app.palette.remove_all();
+    let dt = app.st.borrow().d().map(|d| d.dtype);
+    let Some(dt) = dt else { return };
+    for &k in dt.nodes() {
+        let row = gtk::ListBoxRow::new();
+        row.set_tooltip_text(Some(&format!("{} — click to add, or drag onto the canvas", k.label())));
+        let bx = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        bx.add_css_class("palette-row");
+        bx.append(&icon_widget(k, 30, 22));
+        bx.append(&gtk::Label::builder().label(k.label()).xalign(0.0).hexpand(true).build());
+        row.set_child(Some(&bx));
+        let src = gtk::DragSource::new();
+        src.set_actions(gdk::DragAction::COPY);
+        src.connect_prepare(move |_, _, _| {
+            let s = serde_json::to_string(&k).unwrap_or_default();
+            Some(gdk::ContentProvider::for_value(&s.to_value()))
+        });
+        row.add_controller(src);
+        let a = app.clone();
+        let gc = gtk::GestureClick::new();
+        gc.connect_released(move |_, n, _, _| {
+            if n == 1 {
+                add_at_center(&a, k);
+            }
+        });
+        row.add_controller(gc);
+        app.palette.append(&row);
+    }
+    // add-element menu
+    let m = gio::Menu::new();
+    for &k in dt.nodes() {
+        let name = serde_json::to_string(&k).unwrap_or_default().trim_matches('"').to_string();
+        m.append(Some(k.label()), Some(&format!("win.add-node::{}", name)));
+    }
+    app.add_btn.set_menu_model(Some(&m));
+}
+
+fn rebuild_edge_dd(app: &A) {
+    let dt = app.st.borrow().d().map(|d| d.dtype);
+    app.suppress.set(true);
+    if let Some(dt) = dt {
+        let labels: Vec<&str> = dt.edges().iter().map(|e| e.label()).collect();
+        app.edge_dd.set_model(Some(&gtk::StringList::new(&labels)));
+        app.edge_dd.set_selected(0);
+    }
+    app.st.borrow_mut().connect_kind = None;
+    app.suppress.set(false);
+}
+
+fn on_active_changed(app: &A) {
+    let has = app.st.borrow().d().is_some();
+    app.stack.set_visible_child_name(if has { "canvas" } else { "empty" });
+    {
+        let mut st = app.st.borrow_mut();
+        st.connect_src = None;
+    }
+    rebuild_palette(app);
+    rebuild_edge_dd(app);
+    refresh_sidebar(app);
+    rebuild_props(app);
+    redraw(app);
+}
+
+fn add_at_center(app: &A, kind: NK) {
+    let Some(area) = active_area(app) else { return };
+    let (w, h) = (area.width() as f64, area.height() as f64);
+    {
+        let mut st = app.st.borrow_mut();
+        let c = st.to_world(w / 2.0, h / 2.0);
+        // offset a bit so repeated adds don't stack exactly
+        let k = (st.d().map_or(0, |d| d.nodes.len()) % 6) as f64 * 20.0;
+        st.add_node(kind, c.x + k, c.y + k);
+    }
+    after_structure_change(app);
+}
+
+fn after_structure_change(app: &A) {
+    rebuild_props(app);
+    refresh_sidebar(app);
+    mark_changed(app);
+    redraw(app);
+}
+
+// ───────────────────────────── tabs ─────────────────────────────
+
+fn open_diagram(app: &A, did: u64) {
+    let existing = app.canvases.borrow().get(&did).cloned();
+    let area = match existing {
+        Some(a) => a,
+        None => {
+            let area = make_canvas(app, did);
+            app.canvases.borrow_mut().insert(did, area.clone());
+            let name = app.st.borrow().project.diagram(did).map(|d| d.name.clone()).unwrap_or_default();
+            let page = app.tab_view.append(&area);
+            page.set_title(&name);
+            area
+        }
+    };
+    let page = app.tab_view.page(&area);
+    app.tab_view.set_selected_page(&page);
+    // in case the signal didn't fire (already selected)
+    if app.st.borrow().active != Some(did) {
+        app.st.borrow_mut().active = Some(did);
+        on_active_changed(app);
+    }
+    area.grab_focus();
+}
+
+fn close_diagram_tab(app: &A, did: u64) {
+    let area = app.canvases.borrow().get(&did).cloned();
+    if let Some(area) = area {
+        let page = app.tab_view.page(&area);
+        app.tab_view.close_page(&page);
+    }
+}
+
+fn diagram_for_page(app: &A, page: &adw::TabPage) -> Option<u64> {
+    let child = page.child();
+    app.canvases.borrow().iter().find(|(_, a)| a.upcast_ref::<gtk::Widget>() == &child).map(|(id, _)| *id)
+}
+
+// ───────────────────────────── canvas ─────────────────────────────
+
+fn make_canvas(app: &A, did: u64) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    area.set_hexpand(true);
+    area.set_vexpand(true);
+    area.set_focusable(true);
+    area.set_can_focus(true);
+    {
+        let a = app.clone();
+        area.set_draw_func(move |_, cr, w, h| draw_canvas(&a, did, cr, w as f64, h as f64));
+    }
+
+    // primary drag: select / move / connect / pan
+    let drag = gtk::GestureDrag::new();
+    drag.set_button(gdk::BUTTON_PRIMARY);
+    {
+        let a = app.clone();
+        let ar = area.clone();
+        drag.connect_drag_begin(move |g, x, y| {
+            ar.grab_focus();
+            let shift = g.current_event_state().contains(gdk::ModifierType::SHIFT_MASK);
+            on_press(&a, x, y, shift);
+        });
+    }
+    {
+        let a = app.clone();
+        drag.connect_drag_update(move |_, ox, oy| on_drag(&a, ox, oy));
+    }
+    {
+        let a = app.clone();
+        drag.connect_drag_end(move |_, _, _| on_release(&a));
+    }
+    area.add_controller(drag);
+
+    // middle drag: pan
+    let pan = gtk::GestureDrag::new();
+    pan.set_button(gdk::BUTTON_MIDDLE);
+    {
+        let a = app.clone();
+        pan.connect_drag_begin(move |_, _, _| {
+            let mut st = a.st.borrow_mut();
+            if let Some(d) = st.d() {
+                let (vx, vy) = (d.view.x, d.view.y);
+                st.drag = Drag::Pan { vx, vy, moved: true };
+            }
+        });
+    }
+    {
+        let a = app.clone();
+        pan.connect_drag_update(move |_, ox, oy| on_drag(&a, ox, oy));
+    }
+    {
+        let a = app.clone();
+        pan.connect_drag_end(move |_, _, _| {
+            a.st.borrow_mut().drag = Drag::None;
+        });
+    }
+    area.add_controller(pan);
+
+    // double click
+    let dbl = gtk::GestureClick::new();
+    dbl.set_button(gdk::BUTTON_PRIMARY);
+    {
+        let a = app.clone();
+        dbl.connect_pressed(move |_, n, x, y| {
+            if n == 2 {
+                on_double(&a, x, y);
+            }
+        });
+    }
+    area.add_controller(dbl);
+
+    // right click
+    let rc = gtk::GestureClick::new();
+    rc.set_button(gdk::BUTTON_SECONDARY);
+    {
+        let a = app.clone();
+        let ar = area.clone();
+        rc.connect_pressed(move |_, _, x, y| {
+            let hit = {
+                let st = a.st.borrow();
+                let p = st.to_world(x, y);
+                st.hit(p)
+            };
+            let changed = {
+                let mut st = a.st.borrow_mut();
+                match hit {
+                    Hit::Node(id, _) => {
+                        if !st.sel_nodes.contains(&id) {
+                            st.select_only(id);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Hit::Edge(id) => {
+                        st.sel_nodes.clear();
+                        st.sel_edge = Some(id);
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if changed {
+                rebuild_props(&a);
+                redraw(&a);
+            }
+            if hit != Hit::None {
+                if let Some(p) = ar.compute_point(&a.overlay, &gtk::graphene::Point::new(x as f32, y as f32)) {
+                    a.ctx_menu.set_pointing_to(Some(&gdk::Rectangle::new(p.x() as i32, p.y() as i32, 1, 1)));
+                    a.ctx_menu.popup();
+                }
+            }
+        });
+    }
+    area.add_controller(rc);
+
+    // scroll / zoom
+    let sc = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+    {
+        let a = app.clone();
+        sc.connect_scroll(move |c, dx, dy| {
+            let mods = c.current_event_state();
+            let wheel = c.unit() == gdk::ScrollUnit::Wheel;
+            if mods.contains(gdk::ModifierType::CONTROL_MASK) {
+                let f = if wheel { (-dy * 0.15).exp() } else { (-dy * 0.01).exp() };
+                let (sx, sy) = a.st.borrow().pointer_screen;
+                zoom_at(&a, sx, sy, f);
+            } else {
+                let k = if wheel { 40.0 } else { 1.0 };
+                let (dx, dy) = if mods.contains(gdk::ModifierType::SHIFT_MASK) { (dy, dx) } else { (dx, dy) };
+                let mut st = a.st.borrow_mut();
+                if let Some(d) = st.dm() {
+                    d.view.x -= dx * k;
+                    d.view.y -= dy * k;
+                }
+                drop(st);
+                redraw(&a);
+            }
+            glib::Propagation::Stop
+        });
+    }
+    area.add_controller(sc);
+
+    // pointer tracking
+    let mo = gtk::EventControllerMotion::new();
+    {
+        let a = app.clone();
+        mo.connect_motion(move |_, x, y| {
+            let need = {
+                let mut st = a.st.borrow_mut();
+                st.pointer_screen = (x, y);
+                if matches!(st.drag, Drag::None) {
+                    st.pointer = st.to_world(x, y);
+                }
+                st.connect_src.is_some()
+            };
+            if need {
+                redraw(&a);
+            }
+        });
+    }
+    area.add_controller(mo);
+
+    // keyboard
+    let key = gtk::EventControllerKey::new();
+    {
+        let a = app.clone();
+        key.connect_key_pressed(move |_, k, _, mods| on_key(&a, k, mods));
+    }
+    area.add_controller(key);
+
+    // drop from palette
+    let dt = gtk::DropTarget::new(glib::Type::STRING, gdk::DragAction::COPY);
+    {
+        let a = app.clone();
+        dt.connect_drop(move |_, v, x, y| {
+            let Ok(s) = v.get::<String>() else { return false };
+            let Ok(kind) = serde_json::from_str::<NK>(&s) else { return false };
+            {
+                let mut st = a.st.borrow_mut();
+                let p = st.to_world(x, y);
+                st.add_node(kind, p.x, p.y);
+            }
+            after_structure_change(&a);
+            true
+        });
+    }
+    area.add_controller(dt);
+    area
+}
+
+fn zoom_at(app: &A, sx: f64, sy: f64, factor: f64) {
+    {
+        let mut st = app.st.borrow_mut();
+        let Some(d) = st.dm() else { return };
+        let z = d.view.zoom;
+        let nz = (z * factor).clamp(0.1, 4.0);
+        let wx = (sx - d.view.x) / z;
+        let wy = (sy - d.view.y) / z;
+        d.view.zoom = nz;
+        d.view.x = sx - wx * nz;
+        d.view.y = sy - wy * nz;
+    }
+    redraw(app);
+}
+
+fn zoom_center(app: &A, factor: f64) {
+    if let Some(a) = active_area(app) {
+        zoom_at(app, a.width() as f64 / 2.0, a.height() as f64 / 2.0, factor);
+    }
+}
+
+fn fit_view(app: &A) {
+    let Some(area) = active_area(app) else { return };
+    let (w, h) = (area.width() as f64, area.height() as f64);
+    if w < 10.0 || h < 10.0 {
+        return;
+    }
+    {
+        let mut st = app.st.borrow_mut();
+        let Some(d) = st.dm() else { return };
+        render::prepare(d);
+        let Some((bx, by, bw, bh)) = render::bounds(d) else {
+            d.view = View::default();
+            return;
+        };
+        let z = ((w - 100.0) / bw).min((h - 100.0) / bh).clamp(0.1, 1.5);
+        d.view.zoom = z;
+        d.view.x = (w - bw * z) / 2.0 - bx * z;
+        d.view.y = (h - bh * z) / 2.0 - by * z;
+    }
+    redraw(app);
+}
+
+fn draw_canvas(app: &A, did: u64, cr: &gtk::cairo::Context, w: f64, h: f64) {
+    let mut st = app.st.borrow_mut();
+    let st = &mut *st;
+    let theme = if st.dark { Theme::dark() } else { Theme::light() };
+    set(cr, theme.bg);
+    cr.paint().ok();
+    let is_active = st.active == Some(did);
+    {
+        let Some(d) = st.project.diagram_mut(did) else { return };
+        render::prepare(d);
+    }
+    let Some(d) = st.project.diagram(did) else { return };
+    let v = &d.view;
+    // dotted grid
+    let g = 20.0 * v.zoom;
+    if g >= 7.0 {
+        let ox = v.x.rem_euclid(g);
+        let oy = v.y.rem_euclid(g);
+        set(cr, theme.grid);
+        let r = (1.1 * v.zoom.sqrt()).max(0.8);
+        let mut x = ox;
+        while x < w {
+            let mut y = oy;
+            while y < h {
+                cr.rectangle(x - r / 2.0, y - r / 2.0, r, r);
+                y += g;
+            }
+            x += g;
+        }
+        cr.fill().ok();
+    }
+    if d.nodes.is_empty() {
+        let p = Paint { t: theme, icon: false, sel_edge: None };
+        text(cr, &p, "Empty diagram", w / 2.0, h / 2.0 - 14.0, render::TITLE, theme.muted, Al::C);
+        text(
+            cr,
+            &p,
+            "Drag elements from the sidebar, or double-click the canvas to add one",
+            w / 2.0,
+            h / 2.0 + 10.0,
+            render::BODY,
+            theme.muted,
+            Al::C,
+        );
+    }
+    cr.save().ok();
+    cr.translate(v.x, v.y);
+    cr.scale(v.zoom, v.zoom);
+    let paint = Paint { t: theme, icon: false, sel_edge: if is_active { st.sel_edge } else { None } };
+    draw_diagram(cr, &paint, d);
+
+    if is_active {
+        let z = v.zoom;
+        let selc = theme.sel;
+        for id in &st.sel_nodes {
+            if let Some(n) = d.node(*id) {
+                cr.set_dash(&[5.0 / z, 3.0 / z], 0.0);
+                cr.rectangle(n.x - 4.0, n.y - 4.0, n.w + 8.0, n.h + 8.0);
+                set(cr, selc);
+                cr.set_line_width(1.5 / z);
+                cr.stroke().ok();
+                cr.set_dash(&[], 0.0);
+            }
+        }
+        if st.sel_nodes.len() == 1 {
+            if let Some(n) = d.node(st.sel_nodes[0]) {
+                if n.kind.resize() != Resize::None {
+                    let s = 9.0 / z;
+                    cr.rectangle(n.x + n.w - s / 2.0, n.y + n.h - s / 2.0, s, s);
+                    set(cr, selc);
+                    cr.fill().ok();
+                }
+                if has_connect_handle(n, d.dtype) && !matches!(st.drag, Drag::Move { changed: true, .. }) {
+                    let hp = connect_handle_pos(n);
+                    let r = 8.0 / z;
+                    cr.new_sub_path();
+                    cr.arc(hp.x, hp.y, r, 0.0, std::f64::consts::TAU);
+                    set(cr, selc);
+                    cr.fill().ok();
+                    set(cr, C(1.0, 1.0, 1.0, 1.0));
+                    cr.set_line_width(1.6 / z);
+                    cr.move_to(hp.x - r * 0.5, hp.y);
+                    cr.line_to(hp.x + r * 0.5, hp.y);
+                    cr.move_to(hp.x, hp.y - r * 0.5);
+                    cr.line_to(hp.x, hp.y + r * 0.5);
+                    cr.stroke().ok();
+                }
+            }
+        }
+        // connect preview
+        let mut preview: Option<(u64, f64)> = None;
+        if let Drag::Connect { from, y } = st.drag {
+            preview = Some((from, y));
+        } else if st.connect_mode {
+            preview = st.connect_src;
+        }
+        if let Some((from, y)) = preview {
+            if let Some(n) = d.node(from) {
+                let start = if d.dtype == DT::Sequence && n.kind.is_lifeline() { pt(n.cx(), y) } else { pt(n.cx(), n.cy()) };
+                let p = st.pointer;
+                if let Some(t) = st.node_at(p, from) {
+                    if let Some(tn) = d.node(t) {
+                        rrect(cr, tn.x - 5.0, tn.y - 5.0, tn.w + 10.0, tn.h + 10.0, 6.0);
+                        set(cr, selc.a(0.15));
+                        cr.fill_preserve().ok();
+                        set(cr, selc);
+                        cr.set_line_width(2.0 / z);
+                        cr.stroke().ok();
+                    }
+                }
+                rrect(cr, n.x - 5.0, n.y - 5.0, n.w + 10.0, n.h + 10.0, 6.0);
+                set(cr, selc);
+                cr.set_line_width(2.0 / z);
+                cr.stroke().ok();
+                cr.set_dash(&[6.0 / z, 4.0 / z], 0.0);
+                cr.move_to(start.x, start.y);
+                if d.dtype == DT::Sequence && n.kind.is_lifeline() {
+                    cr.line_to(p.x, y);
+                } else {
+                    cr.line_to(p.x, p.y);
+                }
+                cr.set_line_width(2.0 / z);
+                cr.stroke().ok();
+                cr.set_dash(&[], 0.0);
+            }
+        }
+        if let Drag::Marquee = st.drag {
+            let (a, b) = (st.drag_start, st.pointer);
+            cr.rectangle(a.x.min(b.x), a.y.min(b.y), (a.x - b.x).abs(), (a.y - b.y).abs());
+            set(cr, selc.a(0.12));
+            cr.fill_preserve().ok();
+            set(cr, selc);
+            cr.set_line_width(1.0 / z);
+            cr.stroke().ok();
+        }
+    }
+    cr.restore().ok();
+}
+
+fn on_press(app: &A, x: f64, y: f64, shift: bool) {
+    let mut sel_changed = false;
+    let mut structure = false;
+    {
+        let mut st = app.st.borrow_mut();
+        let st = &mut *st;
+        let Some(d) = st.d() else { return };
+        let view = (d.view.x, d.view.y);
+        let seq = d.dtype == DT::Sequence;
+        let p = st.to_world(x, y);
+        st.drag_start = p;
+        st.pointer = p;
+        let hit = st.hit(p);
+        st.drag = Drag::None;
+        match hit {
+            Hit::Resize(id) => {
+                let n = st.d().unwrap().node(id).unwrap();
+                st.drag = Drag::Resize { id, w0: n.w, h0: n.h, changed: false };
+            }
+            Hit::ConnectHandle(id) => st.drag = Drag::Connect { from: id, y: p.y },
+            _ if st.connect_mode => {
+                if let Hit::Node(id, _) = hit {
+                    if let Some((src, sy)) = st.connect_src.take() {
+                        st.create_edge(src, id, sy);
+                        sel_changed = true;
+                        structure = true;
+                    } else {
+                        st.connect_src = Some((id, p.y));
+                    }
+                } else {
+                    st.connect_src = None;
+                }
+            }
+            Hit::Edge(id) => {
+                if st.sel_edge != Some(id) || !st.sel_nodes.is_empty() {
+                    sel_changed = true;
+                }
+                st.sel_nodes.clear();
+                st.sel_edge = Some(id);
+                let e = st.d().unwrap().edge(id).unwrap();
+                if seq && e.kind.is_message() {
+                    st.drag = Drag::Msg { id, y0: e.y.unwrap_or(0.0), changed: false };
+                }
+            }
+            Hit::Node(id, part) => {
+                let kind = st.d().unwrap().node(id).unwrap().kind;
+                if seq && kind.is_lifeline() && part == Part::Line && !shift {
+                    st.drag = Drag::Connect { from: id, y: p.y };
+                } else if shift {
+                    if let Some(i) = st.sel_nodes.iter().position(|&s| s == id) {
+                        st.sel_nodes.remove(i);
+                    } else {
+                        st.sel_nodes.push(id);
+                    }
+                    st.sel_edge = None;
+                    sel_changed = true;
+                } else {
+                    if !st.sel_nodes.contains(&id) {
+                        st.select_only(id);
+                        sel_changed = true;
+                    }
+                    st.start_move();
+                }
+            }
+            Hit::None => {
+                st.drag = if shift { Drag::Marquee } else { Drag::Pan { vx: view.0, vy: view.1, moved: false } };
+            }
+        }
+    }
+    if sel_changed {
+        rebuild_props(app);
+    }
+    if structure {
+        refresh_sidebar(app);
+        mark_changed(app);
+    }
+    redraw(app);
+}
+
+fn on_drag(app: &A, ox: f64, oy: f64) {
+    {
+        let mut st = app.st.borrow_mut();
+        let st = &mut *st;
+        let z = st.zoom();
+        let p = pt(st.drag_start.x + ox / z, st.drag_start.y + oy / z);
+        let (dx, dy) = (p.x - st.drag_start.x, p.y - st.drag_start.y);
+        match st.drag.clone() {
+            Drag::Pan { vx, vy, .. } => {
+                if let Some(d) = st.dm() {
+                    d.view.x = vx + ox;
+                    d.view.y = vy + oy;
+                }
+                if ox.abs() + oy.abs() > 3.0 {
+                    if let Drag::Pan { moved, .. } = &mut st.drag {
+                        *moved = true;
+                    }
+                }
+                // panning shifts the world under the pointer; keep start in screen terms
+                return drop_and_redraw(app);
+            }
+            Drag::Move { items, changed } => {
+                if !changed {
+                    if (ox * ox + oy * oy).sqrt() < 3.0 {
+                        return;
+                    }
+                    st.push_hist();
+                    if let Drag::Move { changed, .. } = &mut st.drag {
+                        *changed = true;
+                    }
+                }
+                let Some(&(_, fx, fy)) = items.first() else { return };
+                let ndx = st.snapv(fx + dx) - fx;
+                let ndy = st.snapv(fy + dy) - fy;
+                if let Some(d) = st.dm() {
+                    for (id, x0, y0) in items {
+                        if let Some(n) = d.node_mut(id) {
+                            n.x = x0 + ndx;
+                            n.y = y0 + ndy;
+                        }
+                    }
+                }
+            }
+            Drag::Resize { id, w0, h0, changed } => {
+                if !changed {
+                    st.push_hist();
+                    if let Drag::Resize { changed, .. } = &mut st.drag {
+                        *changed = true;
+                    }
+                }
+                let nw = st.snapv(w0 + dx).max(6.0);
+                let nh = st.snapv(h0 + dy).max(6.0);
+                if let Some(n) = st.dm().and_then(|d| d.node_mut(id)) {
+                    n.w = nw;
+                    n.h = nh;
+                }
+            }
+            Drag::Msg { id, y0, changed } => {
+                if !changed {
+                    if oy.abs() < 2.0 {
+                        return;
+                    }
+                    st.push_hist();
+                    if let Drag::Msg { changed, .. } = &mut st.drag {
+                        *changed = true;
+                    }
+                }
+                let ny = st.snapv(y0 + dy);
+                if let Some(e) = st.dm().and_then(|d| d.edge_mut(id)) {
+                    e.y = Some(ny);
+                }
+            }
+            _ => {}
+        }
+        st.pointer = p;
+    }
+    redraw(app);
+}
+
+fn drop_and_redraw(app: &A) {
+    redraw(app);
+}
+
+fn on_release(app: &A) {
+    let mut sel_changed = false;
+    let mut structure = false;
+    let mut moved = false;
+    {
+        let mut st = app.st.borrow_mut();
+        let st = &mut *st;
+        let drag = std::mem::replace(&mut st.drag, Drag::None);
+        let z = st.zoom();
+        match drag {
+            Drag::Pan { moved: false, .. } => {
+                if !st.sel_nodes.is_empty() || st.sel_edge.is_some() {
+                    st.sel_nodes.clear();
+                    st.sel_edge = None;
+                    sel_changed = true;
+                }
+            }
+            Drag::Move { items, changed: true } => {
+                moved = true;
+                if let Some(d) = st.dm() {
+                    if d.dtype == DT::Sequence {
+                        let ids: Vec<u64> = items.iter().map(|i| i.0).collect();
+                        let snapshot = d.clone();
+                        for n in d.nodes.iter_mut().filter(|n| ids.contains(&n.id) && n.kind == NK::Activation) {
+                            snap_activation(&snapshot, n);
+                        }
+                    }
+                }
+            }
+            Drag::Resize { changed: true, .. } | Drag::Msg { changed: true, .. } => moved = true,
+            Drag::Connect { from, y } => {
+                let p = st.pointer;
+                let travelled = dist(p, st.drag_start) * z;
+                let seq = st.d().map_or(false, |d| d.dtype == DT::Sequence);
+                if let Some(t) = st.node_at(p, from) {
+                    if t != from || (travelled > 12.0) {
+                        if st.create_edge(from, t, y).is_some() {
+                            sel_changed = true;
+                            structure = true;
+                        }
+                    }
+                } else if !seq && travelled > 30.0 {
+                    // dropped on empty canvas: create a new element of the same kind and connect it
+                    let kind = st.d().and_then(|d| d.node(from)).map(|n| n.kind);
+                    if let Some(kind) = kind.filter(|k| *k != NK::Note && !k.container()) {
+                        let (cx, cy) = (p.x, p.y);
+                        if let Some(nid) = st.add_node(kind, cx, cy) {
+                            st.create_edge(from, nid, y);
+                            sel_changed = true;
+                            structure = true;
+                        }
+                    }
+                }
+            }
+            Drag::Marquee => {
+                let (a, b) = (st.drag_start, st.pointer);
+                let (x0, y0, x1, y1) = (a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y));
+                if let Some(d) = st.d() {
+                    let ids: Vec<u64> = d
+                        .nodes
+                        .iter()
+                        .filter(|n| n.x >= x0 && n.y >= y0 && n.x + n.w <= x1 && n.y + n.h <= y1)
+                        .map(|n| n.id)
+                        .collect();
+                    st.sel_nodes = ids;
+                    st.sel_edge = None;
+                    sel_changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if sel_changed {
+        rebuild_props(app);
+    }
+    if structure {
+        refresh_sidebar(app);
+    }
+    if structure || moved {
+        mark_changed(app);
+    }
+    redraw(app);
+}
+
+fn on_double(app: &A, x: f64, y: f64) {
+    let hit = {
+        let st = app.st.borrow();
+        st.hit(st.to_world(x, y))
+    };
+    match hit {
+        Hit::Node(..) | Hit::Edge(..) => {
+            // selection was already set by the press; focus the first field
+            let w = app.focus_target.borrow().clone();
+            if let Some(w) = w {
+                w.grab_focus();
+            }
+        }
+        Hit::None => {
+            let kind = app.st.borrow().d().map(|d| d.dtype.nodes()[0]);
+            if let Some(kind) = kind {
+                {
+                    let mut st = app.st.borrow_mut();
+                    let p = st.to_world(x, y);
+                    st.add_node(kind, p.x, p.y);
+                }
+                after_structure_change(app);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn on_key(app: &A, k: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
+    let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+    let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+    let lk = k.to_lower();
+    let mut handled = true;
+    match k {
+        gdk::Key::Delete | gdk::Key::BackSpace | gdk::Key::KP_Delete => {
+            if app.st.borrow_mut().delete_selection() {
+                after_structure_change(app);
+            }
+        }
+        gdk::Key::Escape => {
+            {
+                let mut st = app.st.borrow_mut();
+                st.connect_src = None;
+                st.sel_nodes.clear();
+                st.sel_edge = None;
+            }
+            app.connect_btn.set_active(false);
+            rebuild_props(app);
+            redraw(app);
+        }
+        gdk::Key::Up | gdk::Key::Down | gdk::Key::Left | gdk::Key::Right => {
+            let step = if shift { 10.0 } else { 1.0 };
+            let (dx, dy) = match k {
+                gdk::Key::Up => (0.0, -step),
+                gdk::Key::Down => (0.0, step),
+                gdk::Key::Left => (-step, 0.0),
+                _ => (step, 0.0),
+            };
+            let any = {
+                let mut st = app.st.borrow_mut();
+                if st.sel_nodes.is_empty() {
+                    false
+                } else {
+                    st.push_hist();
+                    let ids = st.sel_nodes.clone();
+                    if let Some(d) = st.dm() {
+                        for n in d.nodes.iter_mut().filter(|n| ids.contains(&n.id)) {
+                            n.x += dx;
+                            n.y += dy;
+                        }
+                    }
+                    true
+                }
+            };
+            if any {
+                mark_changed(app);
+                redraw(app);
+            } else {
+                handled = false;
+            }
+        }
+        _ if ctrl && lk == gdk::Key::c => app.st.borrow_mut().copy(),
+        _ if ctrl && lk == gdk::Key::x => {
+            app.st.borrow_mut().copy();
+            if app.st.borrow_mut().delete_selection() {
+                after_structure_change(app);
+            }
+        }
+        _ if ctrl && lk == gdk::Key::v => {
+            app.st.borrow_mut().paste();
+            after_structure_change(app);
+        }
+        _ if ctrl && lk == gdk::Key::d => duplicate(app),
+        _ if ctrl && lk == gdk::Key::a => {
+            {
+                let mut st = app.st.borrow_mut();
+                let ids = st.d().map(|d| d.nodes.iter().map(|n| n.id).collect()).unwrap_or_default();
+                st.sel_nodes = ids;
+                st.sel_edge = None;
+            }
+            rebuild_props(app);
+            redraw(app);
+        }
+        _ if !ctrl && lk == gdk::Key::r => app.connect_btn.set_active(!app.connect_btn.is_active()),
+        _ => handled = false,
+    }
+    if handled {
+        glib::Propagation::Stop
+    } else {
+        glib::Propagation::Proceed
+    }
+}
+
+fn duplicate(app: &A) {
+    {
+        let mut st = app.st.borrow_mut();
+        let saved = st.clipboard.take();
+        st.copy();
+        st.paste();
+        st.clipboard = saved;
+    }
+    after_structure_change(app);
+}
+
+// ───────────────────────────── properties panel ─────────────────────────────
+
+fn clear_box(b: &gtk::Box) {
+    while let Some(c) = b.first_child() {
+        b.remove(&c);
+    }
+}
+
+fn edit_node(app: &A, id: u64, f: impl FnOnce(&mut Node)) {
+    if app.suppress.get() {
+        return;
+    }
+    {
+        let mut st = app.st.borrow_mut();
+        if !st.prop_pushed {
+            st.push_hist();
+            st.prop_pushed = true;
+        }
+        if let Some(n) = st.dm().and_then(|d| d.node_mut(id)) {
+            f(n);
+        }
+    }
+    mark_changed(app);
+    redraw(app);
+}
+
+fn edit_edge(app: &A, id: u64, f: impl FnOnce(&mut Edge)) {
+    if app.suppress.get() {
+        return;
+    }
+    {
+        let mut st = app.st.borrow_mut();
+        if !st.prop_pushed {
+            st.push_hist();
+            st.prop_pushed = true;
+        }
+        if let Some(e) = st.dm().and_then(|d| d.edge_mut(id)) {
+            f(e);
+        }
+    }
+    mark_changed(app);
+    redraw(app);
+}
+
+fn text_area(title: &str, desc: &str, init: &str, mono: bool, on_change: impl Fn(String) + 'static) -> (adw::PreferencesGroup, gtk::TextView) {
+    let g = adw::PreferencesGroup::builder().title(title).build();
+    if !desc.is_empty() {
+        g.set_description(Some(desc));
+    }
+    let tv = gtk::TextView::builder()
+        .monospace(mono)
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .top_margin(8)
+        .bottom_margin(8)
+        .left_margin(10)
+        .right_margin(10)
+        .accepts_tab(false)
+        .build();
+    tv.buffer().set_text(init);
+    tv.buffer().connect_changed(move |b| on_change(b.text(&b.start_iter(), &b.end_iter(), false).to_string()));
+    let fr = gtk::Frame::builder().child(&tv).height_request(84).css_classes(["view"]).build();
+    g.add(&fr);
+    (g, tv)
+}
+
+fn lines(s: &str) -> Vec<String> {
+    s.lines().map(|l| l.trim_end().to_string()).filter(|l| !l.trim().is_empty()).collect()
+}
+
+fn later(app: &A, f: impl FnOnce(&A) + 'static) {
+    let a = app.clone();
+    glib::idle_add_local_once(move || f(&a));
+}
+
+fn rebuild_props(app: &A) {
+    app.suppress.set(true);
+    clear_box(&app.props_box);
+    *app.focus_target.borrow_mut() = None;
+    app.st.borrow_mut().prop_pushed = false;
+    let st = app.st.borrow();
+    let Some(d) = st.d() else {
+        app.props_rev.set_reveal_child(false);
+        app.suppress.set(false);
+        return;
+    };
+    let dt = d.dtype;
+    if let Some(eid) = st.sel_edge {
+        if let Some(e) = d.edge(eid).cloned() {
+            drop(st);
+            edge_props(app, dt, e);
+            app.props_rev.set_reveal_child(true);
+        } else {
+            app.props_rev.set_reveal_child(false);
+        }
+    } else if st.sel_nodes.len() == 1 {
+        if let Some(n) = d.node(st.sel_nodes[0]).cloned() {
+            drop(st);
+            node_props(app, n);
+            app.props_rev.set_reveal_child(true);
+        }
+    } else if st.sel_nodes.len() > 1 {
+        let count = st.sel_nodes.len();
+        drop(st);
+        multi_props(app, count);
+        app.props_rev.set_reveal_child(true);
+    } else {
+        app.props_rev.set_reveal_child(false);
+    }
+    app.suppress.set(false);
+}
+
+fn header_label(text: &str, sub: &str) -> gtk::Box {
+    let b = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    b.append(&gtk::Label::builder().label(text).xalign(0.0).css_classes(["title-3"]).build());
+    b.append(&gtk::Label::builder().label(sub).xalign(0.0).css_classes(["dim-label", "caption"]).build());
+    b
+}
+
+fn node_props(app: &A, n: Node) {
+    let pb = &app.props_box;
+    pb.append(&header_label(n.kind.label(), "Element properties"));
+    let id = n.id;
+    let mut first_focus: Option<gtk::Widget> = None;
+    let mut grp = adw::PreferencesGroup::new();
+    let mut grp_used = false;
+    for f in n.kind.fields() {
+        match f {
+            Field::Switch(kinds) => {
+                let row = adw::ComboRow::builder().title("Type").build();
+                let labels: Vec<&str> = kinds.iter().map(|k| k.label()).collect();
+                row.set_model(Some(&gtk::StringList::new(&labels)));
+                row.set_selected(kinds.iter().position(|k| *k == n.kind).unwrap_or(0) as u32);
+                let a = app.clone();
+                row.connect_selected_notify(move |r| {
+                    let k = kinds[r.selected() as usize];
+                    edit_node(&a, id, |n| {
+                        let old = n.kind;
+                        n.kind = k;
+                        let def = |k: NK| match k {
+                            NK::Interface => "interface",
+                            NK::Enumeration => "enumeration",
+                            NK::Device => "device",
+                            NK::ExecEnv => "executionEnvironment",
+                            _ => "",
+                        };
+                        if n.stereotype == def(old) {
+                            n.stereotype = def(k).to_string();
+                        }
+                    });
+                    later(&a, rebuild_props);
+                });
+                grp.add(&row);
+                grp_used = true;
+            }
+            Field::Name(t) => {
+                let row = adw::EntryRow::builder().title(t).text(&n.name).build();
+                let a = app.clone();
+                row.connect_changed(move |r| {
+                    let s = r.text().to_string();
+                    edit_node(&a, id, |n| n.name = s);
+                });
+                if first_focus.is_none() {
+                    first_focus = Some(row.clone().upcast());
+                }
+                grp.add(&row);
+                grp_used = true;
+            }
+            Field::Stereo => {
+                let row = adw::EntryRow::builder().title("Stereotype").text(&n.stereotype).build();
+                let a = app.clone();
+                row.connect_changed(move |r| {
+                    let s = r.text().trim_matches(|c| c == '«' || c == '»' || c == '<' || c == '>').to_string();
+                    edit_node(&a, id, |n| n.stereotype = s);
+                });
+                grp.add(&row);
+                grp_used = true;
+            }
+            Field::Operator => {
+                let row = adw::ComboRow::builder().title("Operator").build();
+                row.set_model(Some(&gtk::StringList::new(&OPERATORS)));
+                row.set_selected(OPERATORS.iter().position(|o| *o == n.name).unwrap_or(0) as u32);
+                let a = app.clone();
+                row.connect_selected_notify(move |r| {
+                    let s = OPERATORS[r.selected() as usize].to_string();
+                    edit_node(&a, id, |n| n.name = s);
+                });
+                grp.add(&row);
+                grp_used = true;
+            }
+            Field::Duration => {
+                let row = adw::SpinRow::with_range(1.0, 1_000_000.0, 1.0);
+                row.set_title("Duration");
+                row.set_value(if n.duration > 0.0 { n.duration } else { 100.0 });
+                let a = app.clone();
+                row.connect_value_notify(move |r| {
+                    let v = r.value();
+                    edit_node(&a, id, |n| n.duration = v);
+                });
+                grp.add(&row);
+                grp_used = true;
+            }
+            _ => {}
+        }
+    }
+    if grp_used {
+        pb.append(&grp);
+    }
+    grp = adw::PreferencesGroup::new();
+    let _ = &grp;
+    for f in n.kind.fields() {
+        let a = app.clone();
+        match f {
+            Field::NameMulti(t) => {
+                let (g, tv) = text_area(t, "", &n.name, false, move |s| edit_node(&a, id, |n| n.name = s));
+                if first_focus.is_none() {
+                    first_focus = Some(tv.upcast());
+                }
+                pb.append(&g);
+            }
+            Field::Attrs(t, desc) => {
+                let (g, _) = text_area(t, desc, &n.attrs.join("\n"), true, move |s| edit_node(&a, id, |n| n.attrs = lines(&s)));
+                pb.append(&g);
+            }
+            Field::Methods => {
+                let (g, _) = text_area(
+                    "Operations",
+                    "e.g.  + save(o: Order): void   ·   {static} {abstract}",
+                    &n.methods.join("\n"),
+                    true,
+                    move |s| edit_node(&a, id, |n| n.methods = lines(&s)),
+                );
+                pb.append(&g);
+            }
+            Field::Guards => {
+                let (g, tv) = text_area(
+                    "Operands",
+                    "One guard per line — each line adds an operand",
+                    &n.guards.join("\n"),
+                    false,
+                    move |s| edit_node(&a, id, |n| n.guards = lines(&s)),
+                );
+                if first_focus.is_none() {
+                    first_focus = Some(tv.upcast());
+                }
+                pb.append(&g);
+            }
+            Field::Timeline => {
+                let (g, _) = text_area(
+                    "State changes",
+                    "One per line: time state   (e.g.  10 Idle)",
+                    &n.text,
+                    true,
+                    move |s| edit_node(&a, id, |n| n.text = s),
+                );
+                pb.append(&g);
+            }
+            Field::Color => {
+                let g = adw::PreferencesGroup::builder().title("Color").build();
+                let bx = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let cur = n.color.unwrap_or(n.kind.default_color());
+                for i in 0..PALETTE.len() {
+                    let b = gtk::Button::builder().css_classes(["swatch", &format!("swatch-{}", i)]).tooltip_text(PALETTE[i]).build();
+                    if i == cur {
+                        b.add_css_class("selected");
+                    }
+                    let a = app.clone();
+                    b.connect_clicked(move |_| {
+                        edit_node(&a, id, |n| n.color = Some(i));
+                        later(&a, rebuild_props);
+                    });
+                    bx.append(&b);
+                }
+                g.add(&bx);
+                pb.append(&g);
+            }
+            _ => {}
+        }
+    }
+    // actions
+    let g = adw::PreferencesGroup::builder().title("Arrange").build();
+    let bx = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    bx.set_homogeneous(true);
+    for (label, action) in [("Duplicate", "win.duplicate"), ("To Front", "win.raise"), ("To Back", "win.lower")] {
+        let b = gtk::Button::with_label(label);
+        b.set_action_name(Some(action));
+        bx.append(&b);
+    }
+    g.add(&bx);
+    pb.append(&g);
+    let del = gtk::Button::builder().label("Delete Element").css_classes(["destructive-action"]).build();
+    del.set_action_name(Some("win.delete"));
+    pb.append(&del);
+    *app.focus_target.borrow_mut() = first_focus;
+}
+
+fn edge_props(app: &A, dt: DT, e: Edge) {
+    let pb = &app.props_box;
+    pb.append(&header_label(e.kind.label(), "Relationship properties"));
+    let id = e.id;
+    let g = adw::PreferencesGroup::new();
+    let mut kinds: Vec<EK> = dt.edges().to_vec();
+    if !kinds.contains(&EK::Anchor) {
+        kinds.push(EK::Anchor);
+    }
+    if !kinds.contains(&e.kind) {
+        kinds.push(e.kind);
+    }
+    let row = adw::ComboRow::builder().title("Type").build();
+    let labels: Vec<&str> = kinds.iter().map(|k| k.label()).collect();
+    row.set_model(Some(&gtk::StringList::new(&labels)));
+    row.set_selected(kinds.iter().position(|k| *k == e.kind).unwrap_or(0) as u32);
+    {
+        let a = app.clone();
+        let kinds = kinds.clone();
+        row.connect_selected_notify(move |r| {
+            let k = kinds[r.selected() as usize];
+            {
+                let st = a.st.borrow();
+                if let Some(d) = st.d() {
+                    if let Some(e) = d.edge(id) {
+                        if let (Some(na), Some(nb)) = (d.node(e.from), d.node(e.to)) {
+                            if let Err(m) = validate::edge_rule(dt, k, na.kind, nb.kind, e.from == e.to) {
+                                drop(st);
+                                toast(&a, &format!("UML: {}", m));
+                            }
+                        }
+                    }
+                }
+            }
+            edit_edge(&a, id, |e| {
+                e.kind = k;
+            });
+            // message <-> non message conversion in sequence diagrams
+            {
+                let mut st = a.st.borrow_mut();
+                let fy = st.d().and_then(|d| d.edge(id)).and_then(|e| {
+                    let d = st.d().unwrap();
+                    d.node(e.from).map(|n| n.y + 100.0)
+                });
+                if let Some(e) = st.dm().and_then(|d| d.edge_mut(id)) {
+                    if dt == DT::Sequence && k.is_message() && e.y.is_none() {
+                        e.y = fy;
+                    }
+                    if !k.is_message() {
+                        e.y = None;
+                    }
+                }
+            }
+            later(&a, |a| {
+                rebuild_props(a);
+                redraw(a);
+            });
+        });
+    }
+    g.add(&row);
+    let label_title = match dt {
+        DT::Sequence => "Message",
+        DT::Activity | DT::InteractionOverview => "Guard  [condition]",
+        DT::StateMachine => "Trigger [guard] / effect",
+        DT::Communication => "Message  (e.g. 1: call())",
+        _ => "Label",
+    };
+    let lr = adw::EntryRow::builder().title(label_title).text(&e.label).build();
+    {
+        let a = app.clone();
+        lr.connect_changed(move |r| {
+            let s = r.text().to_string();
+            edit_edge(&a, id, |e| e.label = s);
+        });
+    }
+    g.add(&lr);
+    *app.focus_target.borrow_mut() = Some(lr.upcast());
+    let is_msg = dt == DT::Sequence && e.kind.is_message();
+    if e.kind.has_mults() && !is_msg {
+        for (title, src) in [("Source multiplicity", true), ("Target multiplicity", false)] {
+            let r = adw::EntryRow::builder().title(title).text(if src { &e.src_mult } else { &e.tgt_mult }).build();
+            let a = app.clone();
+            r.connect_changed(move |r| {
+                let s = r.text().to_string();
+                edit_edge(&a, id, |e| if src { e.src_mult = s } else { e.tgt_mult = s });
+            });
+            g.add(&r);
+        }
+    }
+    if !is_msg {
+        let sw = adw::SwitchRow::builder().title("Orthogonal routing").active(e.ortho).build();
+        let a = app.clone();
+        sw.connect_active_notify(move |s| {
+            let v = s.is_active();
+            edit_edge(&a, id, |e| e.ortho = v);
+        });
+        g.add(&sw);
+    }
+    pb.append(&g);
+    let bx = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    bx.set_homogeneous(true);
+    let rev = gtk::Button::with_label("Reverse Direction");
+    {
+        let a = app.clone();
+        rev.connect_clicked(move |_| {
+            edit_edge(&a, id, |e| {
+                std::mem::swap(&mut e.from, &mut e.to);
+                std::mem::swap(&mut e.src_mult, &mut e.tgt_mult);
+            });
+            later(&a, rebuild_props);
+        });
+    }
+    bx.append(&rev);
+    let del = gtk::Button::builder().label("Delete").css_classes(["destructive-action"]).build();
+    del.set_action_name(Some("win.delete"));
+    bx.append(&del);
+    pb.append(&bx);
+}
+
+fn multi_props(app: &A, count: usize) {
+    let pb = &app.props_box;
+    pb.append(&header_label(&format!("{} elements", count), "Multiple selection"));
+    let g = adw::PreferencesGroup::builder().title("Align").build();
+    let grid = gtk::Grid::builder().row_spacing(6).column_spacing(6).column_homogeneous(true).build();
+    let ops = [
+        ("Left", 0),
+        ("Center", 1),
+        ("Right", 2),
+        ("Top", 3),
+        ("Middle", 4),
+        ("Bottom", 5),
+        ("Distribute ↔", 6),
+        ("Distribute ↕", 7),
+    ];
+    for (i, (label, op)) in ops.iter().enumerate() {
+        let b = gtk::Button::with_label(label);
+        let a = app.clone();
+        let op = *op;
+        b.connect_clicked(move |_| align(&a, op));
+        grid.attach(&b, (i % 3) as i32, (i / 3) as i32, 1, 1);
+    }
+    g.add(&grid);
+    pb.append(&g);
+    let del = gtk::Button::builder().label("Delete Selection").css_classes(["destructive-action"]).build();
+    del.set_action_name(Some("win.delete"));
+    pb.append(&del);
+}
+
+fn align(app: &A, op: i32) {
+    {
+        let mut st = app.st.borrow_mut();
+        st.push_hist();
+        let ids = st.sel_nodes.clone();
+        let Some(d) = st.dm() else { return };
+        let ns: Vec<&Node> = d.nodes.iter().filter(|n| ids.contains(&n.id)).collect();
+        if ns.is_empty() {
+            return;
+        }
+        let x0 = ns.iter().map(|n| n.x).fold(f64::MAX, f64::min);
+        let x1 = ns.iter().map(|n| n.x + n.w).fold(f64::MIN, f64::max);
+        let y0 = ns.iter().map(|n| n.y).fold(f64::MAX, f64::min);
+        let y1 = ns.iter().map(|n| n.y + n.h).fold(f64::MIN, f64::max);
+        let mut order: Vec<(u64, f64, f64, f64, f64)> = ns.iter().map(|n| (n.id, n.x, n.y, n.w, n.h)).collect();
+        let total_w: f64 = order.iter().map(|o| o.3).sum();
+        let total_h: f64 = order.iter().map(|o| o.4).sum();
+        let cnt = order.len() as f64;
+        match op {
+            6 => order.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap()),
+            7 => order.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap()),
+            _ => {}
+        }
+        let gap_w = if cnt > 1.0 { ((x1 - x0) - total_w) / (cnt - 1.0) } else { 0.0 };
+        let gap_h = if cnt > 1.0 { ((y1 - y0) - total_h) / (cnt - 1.0) } else { 0.0 };
+        let mut cx = x0;
+        let mut cy = y0;
+        for (id, _, _, w, h) in order {
+            let n = d.node_mut(id).unwrap();
+            match op {
+                0 => n.x = x0,
+                1 => n.x = (x0 + x1) / 2.0 - w / 2.0,
+                2 => n.x = x1 - w,
+                3 => n.y = y0,
+                4 => n.y = (y0 + y1) / 2.0 - h / 2.0,
+                5 => n.y = y1 - h,
+                6 => {
+                    n.x = cx.round();
+                    cx += w + gap_w;
+                }
+                _ => {
+                    n.y = cy.round();
+                    cy += h + gap_h;
+                }
+            }
+        }
+    }
+    mark_changed(app);
+    redraw(app);
+}
+
+// ───────────────────────────── signals ─────────────────────────────
+
+fn connect_signals(app: &A, snap_chk: &gtk::CheckButton) {
+    {
+        let a = app.clone();
+        app.tab_view.connect_selected_page_notify(move |tv| {
+            let did = tv.selected_page().and_then(|p| diagram_for_page(&a, &p));
+            let changed = {
+                let mut st = a.st.borrow_mut();
+                if st.active != did {
+                    st.active = did;
+                    st.sel_nodes.clear();
+                    st.sel_edge = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                on_active_changed(&a);
+            }
+        });
+    }
+    {
+        let a = app.clone();
+        app.tab_view.connect_close_page(move |tv, page| {
+            if let Some(did) = diagram_for_page(&a, page) {
+                a.canvases.borrow_mut().remove(&did);
+            }
+            tv.close_page_finish(page, true);
+            if tv.n_pages() == 0 {
+                a.st.borrow_mut().active = None;
+                let a2 = a.clone();
+                glib::idle_add_local_once(move || on_active_changed(&a2));
+            }
+            glib::Propagation::Stop
+        });
+    }
+    {
+        let a = app.clone();
+        app.diagram_list.connect_row_activated(move |_, row| {
+            let id = a.list_ids.borrow().get(row.index() as usize).copied();
+            if let Some(id) = id {
+                open_diagram(&a, id);
+            }
+        });
+    }
+    {
+        let a = app.clone();
+        app.diagram_list.connect_row_selected(move |_, row| {
+            if a.suppress.get() {
+                return;
+            }
+            if let Some(row) = row {
+                let id = a.list_ids.borrow().get(row.index() as usize).copied();
+                if let Some(id) = id {
+                    let a2 = a.clone();
+                    glib::idle_add_local_once(move || open_diagram(&a2, id));
+                }
+            }
+        });
+    }
+    {
+        let a = app.clone();
+        app.filter.connect_search_changed(move |_| refresh_sidebar(&a));
+    }
+    {
+        let a = app.clone();
+        app.type_filter.connect_selected_notify(move |_| refresh_sidebar(&a));
+    }
+    {
+        let a = app.clone();
+        app.connect_btn.connect_toggled(move |b| {
+            {
+                let mut st = a.st.borrow_mut();
+                st.connect_mode = b.is_active();
+                st.connect_src = None;
+            }
+            redraw(&a);
+        });
+    }
+    {
+        let a = app.clone();
+        app.edge_dd.connect_selected_notify(move |dd| {
+            if a.suppress.get() {
+                return;
+            }
+            let mut st = a.st.borrow_mut();
+            let k = st.d().and_then(|d| d.dtype.edges().get(dd.selected() as usize).copied());
+            st.connect_kind = k;
+            drop(st);
+            a.connect_btn.set_active(true);
+        });
+    }
+    {
+        let a = app.clone();
+        snap_chk.connect_toggled(move |c| a.st.borrow_mut().snap = c.is_active());
+    }
+    {
+        let a = app.clone();
+        app.find.connect_activate(move |e| find_next(&a, &e.text()));
+    }
+    {
+        let a = app.clone();
+        app.find.connect_search_changed(move |_| a.st.borrow_mut().find_idx = 0);
+    }
+    {
+        let a = app.clone();
+        app.window.connect_close_request(move |_| {
+            autosave(&a);
+            glib::Propagation::Proceed
+        });
+    }
+}
+
+fn find_next(app: &A, q: &str) {
+    let q = q.to_lowercase();
+    if q.is_empty() {
+        return;
+    }
+    let found = {
+        let mut st = app.st.borrow_mut();
+        let Some(d) = st.d() else { return };
+        let matches: Vec<u64> = d
+            .nodes
+            .iter()
+            .filter(|n| n.name.to_lowercase().contains(&q) || n.attrs.iter().chain(n.methods.iter()).any(|a| a.to_lowercase().contains(&q)))
+            .map(|n| n.id)
+            .collect();
+        if matches.is_empty() {
+            None
+        } else {
+            let id = matches[st.find_idx % matches.len()];
+            st.find_idx += 1;
+            st.select_only(id);
+            Some(id)
+        }
+    };
+    match found {
+        Some(id) => {
+            center_on(app, id);
+            rebuild_props(app);
+        }
+        None => toast(app, "No matching element"),
+    }
+}
+
+fn center_on(app: &A, id: u64) {
+    let Some(area) = active_area(app) else { return };
+    let (w, h) = (area.width() as f64, area.height() as f64);
+    {
+        let mut st = app.st.borrow_mut();
+        let Some(d) = st.dm() else { return };
+        let Some(n) = d.node(id).cloned() else { return };
+        let z = d.view.zoom;
+        d.view.x = w / 2.0 - n.cx() * z;
+        d.view.y = h / 2.0 - n.cy() * z;
+    }
+    redraw(app);
+}
+
+// ───────────────────────────── actions ─────────────────────────────
+
+fn action(app: &A, name: &str, accels: &[&str], f: impl Fn(&A) + 'static) {
+    let act = gio::SimpleAction::new(name, None);
+    let a = app.clone();
+    act.connect_activate(move |_, _| f(&a));
+    app.window.add_action(&act);
+    if !accels.is_empty() {
+        app.gapp.set_accels_for_action(&format!("win.{}", name), accels);
+    }
+}
+
+fn action_s(app: &A, name: &str, f: impl Fn(&A, String) + 'static) {
+    let act = gio::SimpleAction::new(name, Some(glib::VariantTy::STRING));
+    let a = app.clone();
+    act.connect_activate(move |_, v| {
+        if let Some(s) = v.and_then(|v| v.get::<String>()) {
+            f(&a, s);
+        }
+    });
+    app.window.add_action(&act);
+}
+
+fn setup_actions(app: &A) {
+    action(app, "new-diagram", &["<Ctrl>n"], new_diagram_dialog);
+    action(app, "new-project", &["<Ctrl><Shift>n"], |a| {
+        let dirty = a.st.borrow().dirty;
+        if dirty {
+            confirm(a, "Start a new project?", "Unsaved changes in the current project will be lost.", "New Project", |a| {
+                load_project(a, Project::new("Untitled Project"), None);
+                new_diagram_dialog(a);
+            });
+        } else {
+            load_project(a, Project::new("Untitled Project"), None);
+            new_diagram_dialog(a);
+        }
+    });
+    action(app, "open", &["<Ctrl>o"], open_project);
+    action(app, "save", &["<Ctrl>s"], |a| save_project(a, false));
+    action(app, "save-as", &["<Ctrl><Shift>s"], |a| save_project(a, true));
+    action(app, "undo", &["<Ctrl>z"], |a| {
+        let ok = a.st.borrow_mut().undo();
+        if ok {
+            after_structure_change(a);
+        }
+    });
+    action(app, "redo", &["<Ctrl><Shift>z", "<Ctrl>y"], |a| {
+        let ok = a.st.borrow_mut().redo();
+        if ok {
+            after_structure_change(a);
+        }
+    });
+    action(app, "delete", &[], |a| {
+        if a.st.borrow_mut().delete_selection() {
+            after_structure_change(a);
+        }
+    });
+    action(app, "duplicate", &[], duplicate);
+    action(app, "raise", &[], |a| reorder(a, true));
+    action(app, "lower", &[], |a| reorder(a, false));
+    action(app, "zoom-in", &["<Ctrl>plus", "<Ctrl>equal", "<Ctrl>KP_Add"], |a| zoom_center(a, 1.2));
+    action(app, "zoom-out", &["<Ctrl>minus", "<Ctrl>KP_Subtract"], |a| zoom_center(a, 1.0 / 1.2));
+    action(app, "zoom-reset", &["<Ctrl>1"], |a| {
+        let z = a.st.borrow().zoom();
+        zoom_center(a, 1.0 / z);
+    });
+    action(app, "zoom-fit", &["<Ctrl>0"], fit_view);
+    action(app, "auto-layout", &["<Ctrl>l"], |a| {
+        {
+            let mut st = a.st.borrow_mut();
+            st.push_hist();
+            if let Some(d) = st.dm() {
+                layout::auto_layout(d);
+            }
+        }
+        mark_changed(a);
+        fit_view(a);
+    });
+    action(app, "plantuml", &["<Ctrl>u"], plantuml_dialog);
+    action(app, "validate", &["<Ctrl>k"], validate_dialog);
+    action(app, "export-png", &["<Ctrl>e"], |a| export(a, "png", None));
+    action(app, "export-png-light", &[], |a| export(a, "png", Some(false)));
+    action(app, "export-svg", &[], |a| export(a, "svg", None));
+    action(app, "export-svg-light", &[], |a| export(a, "svg", Some(false)));
+    action(app, "export-puml", &[], |a| export(a, "puml", None));
+    action(app, "toggle-sidebar", &["F9"], |a| {
+        if let Some(split) = a.window.content().and_downcast::<adw::OverlaySplitView>() {
+            split.set_show_sidebar(!split.shows_sidebar());
+        }
+    });
+    action(app, "toggle-theme", &[], |_| {
+        let sm = adw::StyleManager::default();
+        sm.set_color_scheme(if sm.is_dark() { adw::ColorScheme::ForceLight } else { adw::ColorScheme::ForceDark });
+    });
+    action(app, "shortcuts", &["<Ctrl>question"], shortcuts_dialog);
+    action(app, "about", &[], |a| {
+        let d = adw::AboutDialog::builder()
+            .application_name("Relatangle")
+            .application_icon(APP_ID)
+            .version(env!("CARGO_PKG_VERSION"))
+            .developer_name("Relatangle contributors")
+            .license_type(gtk::License::MitX11)
+            .comments("A native GNOME editor for all 14 UML diagram types.")
+            .build();
+        d.present(Some(&a.window));
+    });
+    action(app, "rename-project", &[], |a| {
+        let cur = a.st.borrow().project.name.clone();
+        prompt(a, "Rename Project", &cur, "Rename", |a, s| {
+            a.st.borrow_mut().project.name = s;
+            mark_changed(a);
+        });
+    });
+    action_s(app, "add-node", |a, s| {
+        if let Ok(k) = serde_json::from_str::<NK>(&format!("\"{}\"", s)) {
+            add_at_center(a, k);
+        }
+    });
+    action_s(app, "rename-diagram", |a, s| {
+        let Ok(id) = s.parse::<u64>() else { return };
+        let cur = a.st.borrow().project.diagram(id).map(|d| d.name.clone()).unwrap_or_default();
+        prompt(a, "Rename Diagram", &cur, "Rename", move |a, s| {
+            if let Some(d) = a.st.borrow_mut().project.diagram_mut(id) {
+                d.name = s;
+            }
+            refresh_sidebar(a);
+            mark_changed(a);
+        });
+    });
+    action_s(app, "duplicate-diagram", |a, s| {
+        let Ok(id) = s.parse::<u64>() else { return };
+        let nid = {
+            let mut st = a.st.borrow_mut();
+            let Some(mut d) = st.project.diagram(id).cloned() else { return };
+            let nid = st.project.gen_id();
+            d.id = nid;
+            d.name = format!("{} (copy)", d.name);
+            let pos = st.project.diagrams.iter().position(|x| x.id == id).unwrap_or(0);
+            st.project.diagrams.insert(pos + 1, d);
+            nid
+        };
+        refresh_sidebar(a);
+        mark_changed(a);
+        open_diagram(a, nid);
+    });
+    action_s(app, "delete-diagram", |a, s| {
+        let Ok(id) = s.parse::<u64>() else { return };
+        let name = a.st.borrow().project.diagram(id).map(|d| d.name.clone()).unwrap_or_default();
+        confirm(a, &format!("Delete “{}”?", name), "This diagram will be removed from the project.", "Delete", move |a| {
+            close_diagram_tab(a, id);
+            a.st.borrow_mut().project.diagrams.retain(|d| d.id != id);
+            refresh_sidebar(a);
+            mark_changed(a);
+        });
+    });
+}
+
+fn reorder(app: &A, front: bool) {
+    {
+        let mut st = app.st.borrow_mut();
+        st.push_hist();
+        let ids = st.sel_nodes.clone();
+        let Some(d) = st.dm() else { return };
+        let (sel, rest): (Vec<Node>, Vec<Node>) = d.nodes.drain(..).partition(|n| ids.contains(&n.id));
+        d.nodes = if front { rest.into_iter().chain(sel).collect() } else { sel.into_iter().chain(rest).collect() };
+    }
+    mark_changed(app);
+    redraw(app);
+}
+
+// ───────────────────────────── dialogs ─────────────────────────────
+
+fn confirm(app: &A, heading: &str, body: &str, ok: &str, f: impl Fn(&A) + 'static) {
+    let d = adw::AlertDialog::new(Some(heading), Some(body));
+    d.add_responses(&[("cancel", "Cancel"), ("ok", ok)]);
+    d.set_response_appearance("ok", adw::ResponseAppearance::Destructive);
+    d.set_close_response("cancel");
+    let a = app.clone();
+    d.connect_response(None, move |_, r| {
+        if r == "ok" {
+            f(&a);
+        }
+    });
+    d.present(Some(&app.window));
+}
+
+fn prompt(app: &A, heading: &str, init: &str, ok: &str, f: impl Fn(&A, String) + 'static) {
+    let d = adw::AlertDialog::new(Some(heading), None);
+    let entry = gtk::Entry::builder().text(init).activates_default(true).build();
+    d.set_extra_child(Some(&entry));
+    d.add_responses(&[("cancel", "Cancel"), ("ok", ok)]);
+    d.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+    d.set_default_response(Some("ok"));
+    d.set_close_response("cancel");
+    let a = app.clone();
+    let e2 = entry.clone();
+    d.connect_response(None, move |_, r| {
+        let s = e2.text().trim().to_string();
+        if r == "ok" && !s.is_empty() {
+            f(&a, s);
+        }
+    });
+    d.present(Some(&app.window));
+    entry.grab_focus();
+}
+
+fn new_diagram_dialog(app: &A) {
+    let dlg = adw::Dialog::builder().title("New Diagram").content_width(760).content_height(680).build();
+    let tv = adw::ToolbarView::new();
+    let hb = adw::HeaderBar::new();
+    let create = gtk::Button::builder().label("Create").css_classes(["suggested-action"]).build();
+    hb.pack_end(&create);
+    tv.add_top_bar(&hb);
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 18);
+    body.set_margin_start(18);
+    body.set_margin_end(18);
+    body.set_margin_top(12);
+    body.set_margin_bottom(18);
+    let grp = adw::PreferencesGroup::new();
+    let name_row = adw::EntryRow::builder().title("Diagram name").text(DT::Class.label()).build();
+    let ex = adw::SwitchRow::builder().title("Start with example content").subtitle("A small sample you can edit or delete").active(true).build();
+    grp.add(&name_row);
+    grp.add(&ex);
+    body.append(&grp);
+    body.append(&gtk::Label::builder().label("DIAGRAM TYPE").xalign(0.0).css_classes(["sidebar-section"]).margin_start(0).build());
+
+    let flow = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::Single)
+        .max_children_per_line(3)
+        .min_children_per_line(2)
+        .homogeneous(true)
+        .row_spacing(10)
+        .column_spacing(10)
+        .build();
+    for dt in ALL_DT {
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        card.add_css_class("type-card");
+        card.add_css_class("card");
+        let icon = icon_widget(dt.icon_kind(), 72, 46);
+        icon.set_halign(gtk::Align::Start);
+        card.append(&icon);
+        card.append(&gtk::Label::builder().label(dt.label()).xalign(0.0).css_classes(["type-card-title"]).build());
+        card.append(
+            &gtk::Label::builder()
+                .label(dt.desc())
+                .xalign(0.0)
+                .wrap(true)
+                .max_width_chars(26)
+                .css_classes(["dim-label", "caption"])
+                .build(),
+        );
+        flow.insert(&card, -1);
+    }
+    if let Some(c) = flow.child_at_index(0) {
+        flow.select_child(&c);
+    }
+    body.append(&flow);
+    let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&body).vexpand(true).build();
+    tv.set_content(Some(&scroll));
+    dlg.set_child(Some(&tv));
+
+    let edited = Rc::new(Cell::new(false));
+    let setting = Rc::new(Cell::new(false));
+    {
+        let (edited, setting) = (edited.clone(), setting.clone());
+        name_row.connect_changed(move |_| {
+            if !setting.get() {
+                edited.set(true);
+            }
+        });
+    }
+    {
+        let (edited, setting, nr) = (edited.clone(), setting.clone(), name_row.clone());
+        flow.connect_selected_children_changed(move |f| {
+            if let Some(c) = f.selected_children().first() {
+                if !edited.get() {
+                    setting.set(true);
+                    nr.set_text(ALL_DT[c.index() as usize].label());
+                    setting.set(false);
+                }
+            }
+        });
+    }
+    let do_create = {
+        let a = app.clone();
+        let (flow, nr, ex, dlg) = (flow.clone(), name_row.clone(), ex.clone(), dlg.clone());
+        Rc::new(move || {
+            let idx = flow.selected_children().first().map(|c| c.index() as usize).unwrap_or(0);
+            let dt = ALL_DT[idx];
+            let name = nr.text().trim().to_string();
+            let name = if name.is_empty() { dt.label().to_string() } else { name };
+            let id = {
+                let mut st = a.st.borrow_mut();
+                let d = examples::new_diagram(&mut st.project, dt, &name, ex.is_active());
+                let id = d.id;
+                st.project.diagrams.push(d);
+                id
+            };
+            dlg.close();
+            refresh_sidebar(&a);
+            mark_changed(&a);
+            open_diagram(&a, id);
+            if ex.is_active() {
+                let a2 = a.clone();
+                glib::timeout_add_local_once(Duration::from_millis(80), move || fit_view(&a2));
+            }
+        })
+    };
+    {
+        let f = do_create.clone();
+        create.connect_clicked(move |_| f());
+    }
+    {
+        let f = do_create.clone();
+        flow.connect_child_activated(move |_, _| f());
+    }
+    {
+        let f = do_create.clone();
+        name_row.connect_entry_activated(move |_| f());
+    }
+    dlg.present(Some(&app.window));
+}
+
+fn plantuml_dialog(app: &A) {
+    let src = {
+        let st = app.st.borrow();
+        let Some(d) = st.d() else { return };
+        puml::generate(d)
+    };
+    let dlg = adw::Dialog::builder().title("PlantUML Source").content_width(720).content_height(640).build();
+    let tv = adw::ToolbarView::new();
+    let hb = adw::HeaderBar::new();
+    let copy = gtk::Button::builder().icon_name("edit-copy-symbolic").tooltip_text("Copy to clipboard").build();
+    let save = gtk::Button::builder().label("Save…").build();
+    hb.pack_start(&copy);
+    hb.pack_end(&save);
+    tv.add_top_bar(&hb);
+    let view = gtk::TextView::builder()
+        .monospace(true)
+        .editable(false)
+        .top_margin(14)
+        .bottom_margin(14)
+        .left_margin(16)
+        .right_margin(16)
+        .build();
+    view.buffer().set_text(&src);
+    let sc = gtk::ScrolledWindow::builder().child(&view).vexpand(true).build();
+    tv.set_content(Some(&sc));
+    dlg.set_child(Some(&tv));
+    {
+        let a = app.clone();
+        let s = src.clone();
+        copy.connect_clicked(move |_| {
+            a.window.clipboard().set_text(&s);
+            toast(&a, "PlantUML copied to clipboard");
+        });
+    }
+    {
+        let a = app.clone();
+        let d2 = dlg.clone();
+        save.connect_clicked(move |_| {
+            d2.close();
+            export(&a, "puml", None);
+        });
+    }
+    dlg.present(Some(&app.window));
+}
+
+fn validate_dialog(app: &A) {
+    let (issues, name) = {
+        let st = app.st.borrow();
+        let Some(d) = st.d() else { return };
+        (validate::check(d), d.name.clone())
+    };
+    let dlg = adw::Dialog::builder().title("UML Check").content_width(600).content_height(560).build();
+    let tv = adw::ToolbarView::new();
+    tv.add_top_bar(&adw::HeaderBar::new());
+    if issues.is_empty() {
+        let sp = adw::StatusPage::builder()
+            .icon_name("emblem-ok-symbolic")
+            .title("No Problems Found")
+            .description(format!("“{}” follows the UML rules that Relatangle checks.", name))
+            .build();
+        tv.set_content(Some(&sp));
+    } else {
+        let errors = issues.iter().filter(|i| i.severity == Severity::Error).count();
+        let page = adw::PreferencesPage::new();
+        let g = adw::PreferencesGroup::builder()
+            .title(format!("{} error{}, {} warning{}", errors, if errors == 1 { "" } else { "s" }, issues.len() - errors, if issues.len() - errors == 1 { "" } else { "s" }))
+            .description("Click a problem to select the element")
+            .build();
+        for is in issues {
+            let r = adw::ActionRow::builder().title(glib::markup_escape_text(&is.msg).as_str()).activatable(true).build();
+            let icon = gtk::Image::from_icon_name(if is.severity == Severity::Error { "dialog-error-symbolic" } else { "dialog-warning-symbolic" });
+            icon.add_css_class(if is.severity == Severity::Error { "error" } else { "warning" });
+            r.add_prefix(&icon);
+            let a = app.clone();
+            let d2 = dlg.clone();
+            r.connect_activated(move |_| {
+                {
+                    let mut st = a.st.borrow_mut();
+                    match is.target {
+                        Target::Node(id) => st.select_only(id),
+                        Target::Edge(id) => {
+                            st.sel_nodes.clear();
+                            st.sel_edge = Some(id);
+                        }
+                        Target::Diagram => {}
+                    }
+                }
+                if let Target::Node(id) = is.target {
+                    center_on(&a, id);
+                }
+                rebuild_props(&a);
+                redraw(&a);
+                d2.close();
+            });
+            g.add(&r);
+        }
+        page.add(&g);
+        tv.set_content(Some(&page));
+    }
+    dlg.set_child(Some(&tv));
+    dlg.present(Some(&app.window));
+}
+
+fn shortcuts_dialog(app: &A) {
+    let dlg = adw::Dialog::builder().title("Keyboard Shortcuts").content_width(520).content_height(640).build();
+    let tv = adw::ToolbarView::new();
+    tv.add_top_bar(&adw::HeaderBar::new());
+    let page = adw::PreferencesPage::new();
+    let groups: [(&str, &[(&str, &str)]); 3] = [
+        (
+            "Canvas",
+            &[
+                ("Drag empty space / middle mouse", "Pan"),
+                ("Ctrl + scroll", "Zoom"),
+                ("Shift + drag", "Box select"),
+                ("Shift + click", "Add to selection"),
+                ("Double-click canvas", "Add element"),
+                ("Double-click element", "Edit"),
+                ("Drag the + handle", "Connect elements"),
+                ("Drag a lifeline's dashed line", "Create message"),
+                ("R", "Toggle relationship mode"),
+                ("Arrow keys (Shift = 10px)", "Nudge selection"),
+                ("Delete", "Delete selection"),
+            ],
+        ),
+        (
+            "Editing",
+            &[
+                ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
+                ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / cut / paste"),
+                ("Ctrl+D", "Duplicate"),
+                ("Ctrl+A", "Select all"),
+                ("Ctrl+L", "Auto layout"),
+                ("Ctrl+K", "Check UML rules"),
+                ("Ctrl+0 / Ctrl+1", "Fit / 100%"),
+            ],
+        ),
+        (
+            "Files",
+            &[
+                ("Ctrl+N", "New diagram"),
+                ("Ctrl+Shift+N", "New project"),
+                ("Ctrl+O / Ctrl+S", "Open / save"),
+                ("Ctrl+E", "Export PNG"),
+                ("Ctrl+U", "PlantUML source"),
+                ("F9", "Toggle sidebar"),
+            ],
+        ),
+    ];
+    for (title, rows) in groups {
+        let g = adw::PreferencesGroup::builder().title(title).build();
+        for (k, v) in rows {
+            let r = adw::ActionRow::builder().title(*v).build();
+            r.add_suffix(&gtk::Label::builder().label(*k).css_classes(["dim-label"]).build());
+            g.add(&r);
+        }
+        page.add(&g);
+    }
+    tv.set_content(Some(&page));
+    dlg.set_child(Some(&tv));
+    dlg.present(Some(&app.window));
+}
+
+// ───────────────────────────── files ─────────────────────────────
+
+fn file_filter(name: &str, patterns: &[&str]) -> gio::ListStore {
+    let f = gtk::FileFilter::new();
+    f.set_name(Some(name));
+    for p in patterns {
+        f.add_pattern(p);
+    }
+    let store = gio::ListStore::new::<gtk::FileFilter>();
+    store.append(&f);
+    store
+}
+
+fn write_project(app: &A, path: PathBuf) {
+    let json = serde_json::to_string_pretty(&app.st.borrow().project).unwrap_or_default();
+    match std::fs::write(&path, json) {
+        Ok(_) => {
+            {
+                let mut st = app.st.borrow_mut();
+                st.file = Some(path);
+                st.dirty = false;
+            }
+            autosave(app);
+            refresh_headers(app);
+            toast(app, "Project saved");
+        }
+        Err(e) => toast(app, &format!("Could not save: {}", e)),
+    }
+}
+
+fn save_project(app: &A, save_as: bool) {
+    let file = app.st.borrow().file.clone();
+    if let (Some(f), false) = (file, save_as) {
+        write_project(app, f);
+        return;
+    }
+    let name = format!("{}.uml.json", app.st.borrow().project.name);
+    let dlg = gtk::FileDialog::builder().title("Save Project").initial_name(&name).modal(true).build();
+    dlg.set_filters(Some(&file_filter("Relatangle projects", &["*.uml.json", "*.json"])));
+    let a = app.clone();
+    dlg.save(Some(&app.window), gio::Cancellable::NONE, move |res| {
+        if let Ok(f) = res {
+            if let Some(p) = f.path() {
+                write_project(&a, p);
+            }
+        }
+    });
+}
+
+fn open_project(app: &A) {
+    let dlg = gtk::FileDialog::builder().title("Open Project").modal(true).build();
+    dlg.set_filters(Some(&file_filter("Relatangle projects", &["*.uml.json", "*.json"])));
+    let a = app.clone();
+    dlg.open(Some(&app.window), gio::Cancellable::NONE, move |res| {
+        if let Ok(f) = res {
+            if let Some(p) = f.path() {
+                match read_project(&p) {
+                    Ok(pr) => {
+                        load_project(&a, pr, Some(p));
+                        toast(&a, "Project opened");
+                    }
+                    Err(e) => toast(&a, &format!("Could not open file: {}", e)),
+                }
+            }
+        }
+    });
+}
+
+fn load_project(app: &A, project: Project, file: Option<PathBuf>) {
+    let ids: Vec<u64> = app.canvases.borrow().keys().copied().collect();
+    for id in ids {
+        close_diagram_tab(app, id);
+    }
+    let first = project.diagrams.first().map(|d| d.id);
+    {
+        let mut st = app.st.borrow_mut();
+        st.project = project;
+        st.file = file;
+        st.active = None;
+        st.sel_nodes.clear();
+        st.sel_edge = None;
+        st.hist.clear();
+        st.dirty = false;
+    }
+    on_active_changed(app);
+    if let Some(id) = first {
+        open_diagram(app, id);
+    }
+    autosave(app);
+}
+
+fn render_export(d: &mut Diagram, dark: bool, cr: &gtk::cairo::Context, bx: f64, by: f64, w: f64, h: f64) {
+    let theme = if dark { Theme::dark() } else { Theme::light() };
+    set(cr, theme.bg);
+    cr.rectangle(0.0, 0.0, w, h);
+    cr.fill().ok();
+    cr.translate(-bx, -by);
+    let p = Paint { t: theme, icon: false, sel_edge: None };
+    draw_diagram(cr, &p, d);
+}
+
+fn export(app: &A, fmt: &'static str, dark_override: Option<bool>) {
+    let (name, dark) = {
+        let st = app.st.borrow();
+        let Some(d) = st.d() else { return };
+        (d.name.clone(), dark_override.unwrap_or(st.dark))
+    };
+    let dlg = gtk::FileDialog::builder().title("Export").initial_name(&format!("{}.{}", name, fmt)).modal(true).build();
+    dlg.set_filters(Some(&file_filter(&format!("{} files", fmt.to_uppercase()), &[&format!("*.{}", fmt)])));
+    let a = app.clone();
+    dlg.save(Some(&app.window), gio::Cancellable::NONE, move |res| {
+        let Ok(f) = res else { return };
+        let Some(path) = f.path() else { return };
+        let r = (|| -> Result<(), String> {
+            let mut st = a.st.borrow_mut();
+            let d = st.dm().ok_or("no diagram")?;
+            if fmt == "puml" {
+                return std::fs::write(&path, puml::generate(d)).map_err(|e| e.to_string());
+            }
+            render::prepare(d);
+            let (x, y, w, h) = render::bounds(d).ok_or("diagram is empty")?;
+            let pad = 40.0;
+            let (bx, by, bw, bh) = (x - pad, y - pad, w + pad * 2.0, h + pad * 2.0);
+            if fmt == "png" {
+                let scale = 2.0;
+                let surf = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, (bw * scale) as i32, (bh * scale) as i32)
+                    .map_err(|e| e.to_string())?;
+                {
+                    let cr = gtk::cairo::Context::new(&surf).map_err(|e| e.to_string())?;
+                    cr.scale(scale, scale);
+                    render_export(d, dark, &cr, bx, by, bw, bh);
+                }
+                let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+                surf.write_to_png(&mut file).map_err(|e| e.to_string())?;
+            } else {
+                let surf = gtk::cairo::SvgSurface::new(bw, bh, Some(&path)).map_err(|e| e.to_string())?;
+                {
+                    let cr = gtk::cairo::Context::new(&surf).map_err(|e| e.to_string())?;
+                    render_export(d, dark, &cr, bx, by, bw, bh);
+                }
+                surf.finish();
+            }
+            Ok(())
+        })();
+        match r {
+            Ok(_) => toast(&a, &format!("Exported {}", path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())),
+            Err(e) => toast(&a, &format!("Export failed: {}", e)),
+        }
+    });
+}
+
+/// Headless export used by `relatangle --export`.
+pub fn export_headless(project: &mut Project, index: usize, out: &std::path::Path, dark: bool) -> Result<(), String> {
+    let d = project.diagrams.get_mut(index).ok_or("no such diagram")?;
+    render::prepare(d);
+    let (x, y, w, h) = render::bounds(d).ok_or("diagram is empty")?;
+    let pad = 40.0;
+    let (bx, by, bw, bh) = (x - pad, y - pad, w + pad * 2.0, h + pad * 2.0);
+    let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("png");
+    match ext {
+        "svg" => {
+            let surf = gtk::cairo::SvgSurface::new(bw, bh, Some(out)).map_err(|e| e.to_string())?;
+            {
+                let cr = gtk::cairo::Context::new(&surf).map_err(|e| e.to_string())?;
+                render_export(d, dark, &cr, bx, by, bw, bh);
+            }
+            surf.finish();
+        }
+        "puml" => std::fs::write(out, puml::generate(d)).map_err(|e| e.to_string())?,
+        _ => {
+            let surf = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, (bw * 2.0) as i32, (bh * 2.0) as i32)
+                .map_err(|e| e.to_string())?;
+            {
+                let cr = gtk::cairo::Context::new(&surf).map_err(|e| e.to_string())?;
+                cr.scale(2.0, 2.0);
+                render_export(d, dark, &cr, bx, by, bw, bh);
+            }
+            let mut f = std::fs::File::create(out).map_err(|e| e.to_string())?;
+            surf.write_to_png(&mut f).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+pub fn examples_project() -> Project {
+    let mut p = Project::new("All UML Diagrams");
+    for dt in ALL_DT {
+        let d = examples::new_diagram(&mut p, dt, dt.label(), true);
+        p.diagrams.push(d);
+    }
+    p
+}

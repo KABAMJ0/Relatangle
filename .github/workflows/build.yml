@@ -1,0 +1,35 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fedora-rpm:
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - name: Install build dependencies
+        run: dnf install -y git rpm-build rust cargo gcc gtk4-devel libadwaita-devel desktop-file-utils
+      - uses: actions/checkout@v4
+      - name: Test
+        run: cargo test --locked
+      - name: Build RPM
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          RPMBUILD_TOPDIR="$GITHUB_WORKSPACE/rpmbuild" ./scripts/build-rpm.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relatangle-rpm
+          path: rpmbuild/RPMS/**/*.rpm
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: rpmbuild/RPMS/**/*.rpm

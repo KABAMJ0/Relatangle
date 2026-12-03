@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b2d33"/>
+      <stop offset="1" stop-color="#1c1d21"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="12" width="112" height="104" rx="22" fill="#141518"/>
+  <rect x="8" y="8" width="112" height="104" rx="22" fill="url(#bg)"/>
+  <!-- class box -->
+  <rect x="20" y="22" width="48" height="44" rx="5" fill="#2a2a2e" stroke="#46464d" stroke-width="2"/>
+  <path d="M20 35 V27 a5 5 0 0 1 5 -5 H63 a5 5 0 0 1 5 5 V35 Z" fill="#3584e4"/>
+  <rect x="26" y="42" width="30" height="4" rx="2" fill="#9a9aa3"/>
+  <rect x="26" y="52" width="22" height="4" rx="2" fill="#9a9aa3"/>
+  <!-- interface box -->
+  <rect x="74" y="66" width="38" height="34" rx="5" fill="#2a2a2e" stroke="#46464d" stroke-width="2"/>
+  <path d="M74 78 V71 a5 5 0 0 1 5 -5 H107 a5 5 0 0 1 5 5 V78 Z" fill="#9141ac"/>
+  <rect x="80" y="85" width="24" height="4" rx="2" fill="#9a9aa3"/>
+  <!-- realization: dashed line with hollow triangle -->
+  <path d="M44 66 V83 H64" fill="none" stroke="#c8c8d0" stroke-width="3" stroke-dasharray="5 4"/>
+  <path d="M62 75 L74 83 L62 91 Z" fill="#1e1e20" stroke="#c8c8d0" stroke-width="3" stroke-linejoin="round"/>
+  <!-- actor -->
+  <circle cx="94" cy="26" r="6" fill="none" stroke="#ececf0" stroke-width="3"/>
+  <path d="M94 32 V46 M84 37 H104 M94 46 L86 57 M94 46 L102 57" fill="none" stroke="#ececf0" stroke-width="3" stroke-linecap="round"/>
+</svg>

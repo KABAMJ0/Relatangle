@@ -1,0 +1,1656 @@
+{
+  "name": "All UML Diagrams",
+  "diagrams": [
+    {
+      "id": 2,
+      "name": "Class Diagram",
+      "type": "class",
+      "nodes": [
+        {
+          "id": 3,
+          "kind": "class",
+          "x": 40.0,
+          "y": 60.0,
+          "w": 230.0,
+          "h": 148.0,
+          "name": "Customer",
+          "attrs": [
+            "- id: int",
+            "- name: String",
+            "- email: String"
+          ],
+          "methods": [
+            "+ placeOrder(cart: Cart): Order"
+          ],
+          "duration": 0.0
+        },
+        {
+          "id": 4,
+          "kind": "class",
+          "x": 420.0,
+          "y": 60.0,
+          "w": 169.0,
+          "h": 170.0,
+          "name": "Order",
+          "attrs": [
+            "- number: String",
+            "- date: LocalDate",
+            "- status: OrderStatus"
+          ],
+          "methods": [
+            "+ total(): Money",
+            "+ cancel(): void"
+          ],
+          "duration": 0.0
+        },
+        {
+          "id": 5,
+          "kind": "class",
+          "x": 420.0,
+          "y": 320.0,
+          "w": 160.0,
+          "h": 104.0,
+          "name": "OrderLine",
+          "attrs": [
+            "- quantity: int"
+          ],
+          "methods": [
+            "+ subtotal(): Money"
+          ],
+          "duration": 0.0
+        },
+        {
+          "id": 6,
+          "kind": "class",
+          "x": 800.0,
+          "y": 320.0,
+          "w": 160.0,
+          "h": 102.0,
+          "name": "Product",
+          "attrs": [
+            "- sku: String",
+            "- price: Money"
+          ],
+          "duration": 0.0
+        },
+        {
+          "id": 7,
+          "kind": "interface",
+          "x": 800.0,
+          "y": 60.0,
+          "w": 292.0,
+          "h": 94.0,
+          "name": "Payable",
+          "stereotype": "interface",
+          "methods": [
+            "+ pay(method: PaymentMethod): Receipt"
+          ],
+          "duration": 0.0
+        },
+        {
+          "id": 8,
+          "kind": "enumeration",
+          "x": 40.0,
+          "y": 320.0,
+          "w": 160.0,
+          "h": 150.0,
+          "name": "OrderStatus",
+          "stereotype": "enumeration",
+          "attrs": [
+            "NEW",
+            "PAID",
+            "SHIPPED",
+            "CANCELLED"
+          ],
+          "duration": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "id": 9,
+          "kind": "association",
+          "from": 3,
+          "to": 4,
+          "label": "places",
+          "src_mult": "1",
+          "tgt_mult": "0..*",
+          "ortho": true
+        },
+        {
+          "id": 10,
+          "kind": "composition",
+          "from": 4,
+          "to": 5,
+          "label": "",
+          "src_mult": "1",
+          "tgt_mult": "1..*",
+          "ortho": true
+        },
+        {
+          "id": 11,
+          "kind": "directed",
+          "from": 5,
+          "to": 6,
+          "label": "",
+          "tgt_mult": "1",
+          "ortho": true
+        },
+        {
+          "id": 12,
+          "kind": "realization",
+          "from": 4,
+          "to": 7,
+          "label": "",
+          "ortho": true
+        },
+        {
+          "id": 13,
+          "kind": "dependency",
+          "from": 4,
+          "to": 8,
+          "label": "",
+          "ortho": false
+        }
+      ],
+      "view": {
+        "x": 60.0,
+        "y": 40.0,
+        "zoom": 1.0
+      }
+    },
+    {
+      "id": 14,
+      "name": "Object Diagram",
+      "type": "object",
+      "nodes": [
+        {
+          "id": 15,
+          "kind": "object",
+          "x": 60.0,
+          "y": 60.0,
+          "w": 229.0,
+          "h": 92.0,
+          "name": "alice : Customer",
+          "attrs": [
+            "name = \"Alice\"",
+            "email = \"alice@example.com\""
+          ],
+          "duration": 0.0
+        },
+        {
+          "id": 16,
+          "kind": "object",
+          "x": 440.0,
+          "y": 60.0,
+          "w": 160.0,
+          "h": 92.0,
+          "name": "o42 : Order",
+          "attrs": [
+            "number = \"42\"",
+            "status = PAID"
+          ],
+          "duration": 0.0
+        },
+        {
+          "id": 17,
+          "kind": "object",
+          "x": 440.0,
+          "y": 280.0,
+          "w": 160.0,
+          "h": 70.0,
+          "name": "l1 : OrderLine",
+          "attrs": [
+            "quantity = 2"
+          ],
+          "duration": 0.0
+        },
+        {
+          "id": 18,
+          "kind": "object",
+          "x": 800.0,
+          "y": 280.0,
+          "w": 160.0,
+          "h": 92.0,
+          "name": "book : Product",
+          "attrs": [
+            "sku = \"B-001\"",
+            "price = 19.99"
+          ],
+          "duration": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "id": 19,
+          "kind": "link",
+          "from": 15,
+          "to": 16,
+          "label": "places",
+          "ortho": true
+        },
+        {
+          "id": 20,
+          "kind": "link",
+          "from": 16,
+          "to": 17,
+          "label": "",
+          "ortho": true
+        },
+        {
+          "id": 21,
+          "kind": "link",
+          "from": 17,
+          "to": 18,
+          "label": "",
+          "ortho": true
+        }
+      ],
+      "view": {
+        "x": 60.0,
+        "y": 40.0,
+        "zoom": 1.0
+      }
+    },
+    {
+      "id": 22,
+      "name": "Package Diagram",
+      "type": "package",
+      "nodes": [
+        {
+          "id": 23,
+          "kind": "package",
+          "x": 60.0,
+          "y": 60.0,
+          "w": 260.0,
+          "h": 170.0,
+          "name": "ui",
+          "duration": 0.0
+        },
+        {
+          "id": 24,
+          "kind": "class",
+          "x": 90.0,
+          "y": 110.0,
+          "w": 160.0,
+          "h": 56.0,
+          "name": "MainWindow",
+          "duration": 0.0
+        },
+        {
+          "id": 25,
+          "kind": "package",
+          "x": 440.0,
+          "y": 60.0,
+          "w": 260.0,
+          "h": 170.0,
+          "name": "domain",
+          "duration": 0.0
+        },
+        {
+          "id": 26,
+          "kind": "class",
+          "x": 470.0,
+          "y": 110.0,
+          "w": 160.0,
+          "h": 56.0,
+          "name": "Order",
+          "duration": 0.0
+        },
+        {
+          "id": 27,
+          "kind": "package",
+          "x": 440.0,
+          "y": 330.0,
+          "w": 260.0,
+          "h": 170.0,
+          "name": "persistence",
+          "duration": 0.0
+        },
+        {
+          "id": 28,
+          "kind": "interface",
+          "x": 470.0,
+          "y": 380.0,
+          "w": 160.0,
+          "h": 70.0,
+          "name": "OrderRepository",
+          "stereotype": "interface",
+          "duration": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "id": 29,
+          "kind": "import",
+          "from": 23,
+          "to": 25,
+          "label": "",
+          "ortho": true
+        },
+        {
+          "id": 30,
+          "kind": "access",
+          "from": 27,
+          "to": 25,
+          "label": "",
+          "ortho": true
+        }
+      ],
+      "view": {
+        "x": 60.0,
+        "y": 40.0,
+        "zoom": 1.0
+      }
+    },
+    {
+      "id": 31,
+      "name": "Component Diagram",
+      "type": "component",
+      "nodes": [
+        {
+          "id": 32,
+          "kind": "component",
+          "x": 60.0,
+          "y": 80.0,
+          "w": 170.0,
+          "h": 72.0,
+          "name": "WebShop",
+          "duration": 0.0
+        },
+        {
+          "id": 33,
+          "kind": "provided_interface",
+          "x": 330.0,
+          "y": 105.0,
+          "w": 22.0,
+          "h": 22.0,
+          "name": "OrderAPI",
+          "duration": 0.0
+        },
+        {
+          "id": 34,
+          "kind": "component",
+          "x": 460.0,
+          "y": 80.0,
+          "w": 170.0,
+          "h": 72.0,
+          "name": "OrderService",
+          "duration": 0.0
+        },
+        {
+          "id": 35,
+          "kind": "provided_interface",
+          "x": 730.0,
+          "y": 105.0,
+          "w": 22.0,
+          "h": 22.0,
+          "name": "IPayment",
+          "duration": 0.0
+        },
+        {
+          "id": 36,
+          "kind": "component",
+          "x": 860.0,
+          "y": 80.0,
+          "w": 183.0,
+          "h": 72.0,
+          "name": "PaymentGateway",
+          "duration": 0.0
+        },
+        {
+          "id": 37,
+          "kind": "artifact",
+          "x": 460.0,
+          "y": 280.0,
+          "w": 179.0,
+          "h": 72.0,
+          "name": "order-service.jar",
+          "duration": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "id": 38,
+          "kind": "usage",
+          "from": 32,
+          "to": 33,
+          "label": "",
+          "ortho": true
+        },
+        {
+          "id": 39,
+          "kind": "connector",
+          "from": 34,
+          "to": 33,
+          "label": "",
+          "ortho": true
+        },
+        {
+          "id": 40,
+          "kind": "usage",
+          "from": 34,
+          "to": 35,
+          "label": "",
+          "ortho": true
+        },
+        {
+          "id": 41,
+          "kind": "connector",
+          "from": 36,
+          "to": 35,
+          "label": "",
+          "ortho": true
+        },
+        {
+          "id": 42,
+          "kind": "manifest",
+          "from": 37,
+          "to": 34,
+          "label": "",
+          "ortho": true
+        }
+      ],
+      "view": {
+        "x": 60.0,
+        "y": 40.0,
+        "zoom": 1.0
+      }
+    },
+    {
+      "id": 43,
+      "name": "Composite Structure",
+      "type": "composite_structure",
+      "nodes": [
+        {
+          "id": 44,
+          "kind": "structured",
+          "x": 60.0,
+          "y": 60.0,
+          "w": 560.0,
+          "h": 260.0,
+          "name": "Car",
+          "duration": 0.0
+        },
+        {
+          "id": 45,
+          "kind": "part",
+          "x": 100.0,
+          "y": 140.0,
+          "w": 120.0,
+          "h": 50.0,
+          "name": "e : Engine",
+          "duration": 0.0
+        },
+        {
+          "id": 46,
+          "kind": "part",
+          "x": 360.0,
+          "y": 140.0,
+          "w": 128.0,
+          "h": 50.0,
+          "name": "t : Transmission",
+          "duration": 0.0
+        },
+        {
+          "id": 47,
+          "kind": "part",
+          "x": 360.0,
+          "y": 240.0,
+          "w": 120.0,
+          "h": 50.0,
+          "name": "w : Wheel [4]",
+          "duration": 0.0
+        },
+        {
+          "id": 48,
+          "kind": "port",
+          "x": 612.0,
+          "y": 172.0,
+          "w": 16.0,
+          "h": 16.0,
+          "name": "fuel",
+          "duration": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "id": 49,
+          "kind": "connector",
+          "from": 45,
+          "to": 46,
+          "label": "",
+          "ortho": true
+        },
+        {
+          "id": 50,
+          "kind": "connector",
+          "from": 46,
+          "to": 47,
+          "label": "axle",
+          "ortho": true
+        },
+        {
+          "id": 51,
+          "kind": "connector",
+          "from": 45,
+          "to": 48,
+          "label": "",
+          "ortho": true
+        }
+      ],
+      "view": {
+        "x": 60.0,
+        "y": 40.0,
+        "zoom": 1.0
+      }
+    },
+    {
+      "id": 52,
+      "name": "Deployment Diagram",
+      "type": "deployment",
+      "nodes": [
+        {
+          "id": 53,
+          "kind": "deploy_node",
+          "x": 60.0,
+          "y": 60.0,
+          "w": 300.0,
+          "h": 220.0,
+          "name": "Web Server",
+          "stereotype": "device",
+          "duration": 0.0
+        },
+        {
+          "id": 54,
+          "kind": "exec_env",
+          "x": 90.0,
+          "y": 130.0,
+          "w": 240.0,
+          "h": 130.0,
+          "name": "Tomcat 10",
+          "stereotype": "executionEnvironment",
+          "duration": 0.0
+        },
+        {
+          "id": 55,
+          "kind": "artifact",
+          "x": 110.0,
+          "y": 190.0,
+          "w": 170.0,
+          "h": 72.0,
+          "name": "shop.war",
+          "duration": 0.0
+        },
+        {
+          "id": 56,
+          "kind": "device",
+          "x": 520.0,
+          "y": 60.0,
+          "w": 280.0,
+          "h": 220.0,
+          "name": "DB Server",
+          "stereotype": "device",
+          "duration": 0.0
+        },
+        {
+          "id": 57,
+          "kind": "exec_env",
+          "x": 550.0,
+          "y": 130.0,
+          "w": 220.0,
+          "h": 120.0,
+          "name": "PostgreSQL 16",
+          "stereotype": "executionEnvironment",
+          "duration": 0.0
+        },
+        {
+          "id": 58,
+          "kind": "device",
+          "x": 60.0,
+          "y": 360.0,
+          "w": 220.0,
+          "h": 110.0,
+          "name": "Client PC",
+          "stereotype": "device",
+          "duration": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "id": 59,
+          "kind": "comm_path",
+          "from": 53,
+          "to": 56,
+          "label": "«JDBC»",
+          "ortho": true
+        },
+        {
+          "id": 60,
+          "kind": "comm_path",
+          "from": 58,
+          "to": 53,
+          "label": "«HTTPS»",
+          "ortho": true
+        }
+      ],
+      "view": {
+        "x": 60.0,
+        "y": 40.0,
+        "zoom": 1.0
+      }
+    },
+    {
+      "id": 61,
+      "name": "Profile Diagram",
+      "type": "profile",
+      "nodes": [
+        {
+          "id": 62,
+          "kind": "stereotype",
+          "x": 60.0,
+          "y": 60.0,
+          "w": 160.0,
+          "h": 84.0,
+          "name": "Entity",
+          "stereotype": "stereotype",
+          "attrs": [
+            "table: String"
+          ],
+          "duration": 0.0
+        },
+        {
+          "id": 63,
+          "kind": "stereotype",
+          "x": 60.0,
+          "y": 260.0,
+          "w": 187.0,
+          "h": 84.0,
+          "name": "Service",
+          "stereotype": "stereotype",
+          "attrs": [
+            "transactional: Boolean"
+          ],
+          "duration": 0.0
+        },
+        {
+          "id": 64,
+          "kind": "metaclass",
+          "x": 460.0,
+          "y": 160.0,
+          "w": 160.0,
+          "h": 60.0,
+          "name": "Class",
+          "stereotype": "metaclass",
+          "duration": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "id": 65,
+          "kind": "extension",
+          "from": 62,
+          "to": 64,
+          "label": "",
+          "ortho": true
+        },
+        {
+          "id": 66,
+          "kind": "extension",
+          "from": 63,
+          "to": 64,
+          "label": "",
+          "ortho": true
+        }
+      ],
+      "view": {
+        "x": 60.0,
+        "y": 40.0,
+        "zoom": 1.0
+      }
+    },
+    {
+      "id": 67,
+      "name": "Use Case Diagram",
+      "type": "use_case",
+      "nodes": [
+        {
+          "id": 68,
+          "kind": "boundary",
+          "x": 240.0,
+          "y": 40.0,
+          "w": 420.0,
+          "h": 460.0,
+          "name": "Online Shop",
+          "duration": 0.0
+        },
+        {
+          "id": 69,
+          "kind": "actor",
+          "x": 80.0,
+          "y": 140.0,
+          "w": 72.0,
+          "h": 86.0,
+          "name": "Customer",
+          "duration": 0.0
+        },
+        {
+          "id": 70,
+          "kind": "actor",
+          "x": 780.0,
+          "y": 380.0,
+          "w": 51.0,
+          "h": 86.0,
+          "name": "Admin",
+          "duration": 0.0
+        },
+        {
+          "id": 71,
+          "kind": "use_case",
+          "x": 370.0,
+          "y": 100.0,
+          "w": 173.75,
+          "h": 60.0,
+          "name": "Browse products",
+          "duration": 0.0
+        },
+        {
+          "id": 72,
+          "kind": "use_case",
+          "x": 370.0,
+          "y": 200.0,
+          "w": 150.0,
+          "h": 60.0,
+          "name": "Place order",
+          "duration": 0.0
+        },
+        {
+          "id": 73,
+          "kind": "use_case",
+          "x": 280.0,
+          "y": 300.0,
+          "w": 153.75,
+          "h": 60.0,
+          "name": "Make payment",
+          "duration": 0.0
+        },
+        {
+          "id": 74,
+          "kind": "use_case",
+          "x": 480.0,
+          "y": 300.0,
+          "w": 150.0,
+          "h": 60.0,
+          "name": "Apply coupon",
+          "duration": 0.0
+        },
+        {
+          "id": 75,
+          "kind": "use_case",
+          "x": 400.0,
+          "y": 410.0,
+          "w": 163.75,
+          "h": 60.0,
+          "name": "Manage catalog",
+          "duration": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "id": 76,
+          "kind": "association",
+          "from": 69,
+          "to": 71,
+          "label": "",
+          "ortho": false
+        },
+        {
+          "id": 77,
+          "kind": "association",
+          "from": 69,
+          "to": 72,
+          "label": "",
+          "ortho": false
+        },
+        {
+          "id": 78,
+          "kind": "include",
+          "from": 72,
+          "to": 73,
+          "label": "",
+          "ortho": false
+        },
+        {
+          "id": 79,
+          "kind": "extend",
+          "from": 74,
+          "to": 72,
+          "label": "",
+          "ortho": false
+        },
+        {
+          "id": 80,
+          "kind": "association",
+          "from": 70,
+          "to": 75,
+          "label": "",
+          "ortho": false
+        },
+        {
+          "id": 81,
+          "kind": "association",
+          "from": 70,
+          "to": 73,
+          "label": "",
+          "ortho": false
+        }
+      ],
+      "view": {
+        "x": 60.0,
+        "y": 40.0,
+        "zoom": 1.0
+      }
+    },
+    {
+      "id": 82,
+      "name": "Activity Diagram",
+      "type": "activity",
+      "nodes": [
+        {
+          "id": 83,
+          "kind": "swimlane",
+          "x": 40.0,
+          "y": 30.0,
+          "w": 260.0,
+          "h": 700.0,
+          "name": "Customer",
+          "duration": 0.0
+        },
+        {
+          "id": 84,
+          "kind": "swimlane",
+          "x": 300.0,
+          "y": 30.0,
+          "w": 420.0,
+          "h": 700.0,
+          "name": "Shop",
+          "duration": 0.0
+        },
+        {
+          "id": 85,
+          "kind": "initial",
+          "x": 157.0,
+          "y": 90.0,
+          "w": 26.0,
+          "h": 26.0,
+          "name": "",
+          "duration": 0.0
+        },
+        {
+          "id": 86,
+          "kind": "action",
+          "x": 110.0,
+          "y": 150.0,
+          "w": 120.0,
+          "h": 44.0,
+          "name": "Place order",
+          "duration": 0.0
+        },
+        {
+          "id": 87,
+          "kind": "action",
+          "x": 450.0,
+          "y": 150.0,
+          "w": 127.0,
+          "h": 44.0,
+          "name": "Receive order",
+          "duration": 0.0
+        },
+        {
+          "id": 88,
+          "kind": "decision",
+          "x": 485.0,
+          "y": 240.0,
+          "w": 50.0,
+          "h": 50.0,
+          "name": "",
+          "duration": 0.0
+        },
+        {
+          "id": 89,
+          "kind": "bar",
+          "x": 410.0,
+          "y": 340.0,
+          "w": 200.0,
+          "h": 8.0,
+          "name": "",
+          "duration": 0.0
+        },
+        {
+          "id": 90,
+          "kind": "action",
+          "x": 340.0,
+          "y": 400.0,
+          "w": 120.0,
+          "h": 44.0,
+          "name": "Ship goods",
+          "duration": 0.0
+        },
+        {
+          "id": 91,
+          "kind": "action",
+          "x": 540.0,
+          "y": 400.0,
+          "w": 120.0,
+          "h": 44.0,
+          "name": "Send invoice",
+          "duration": 0.0
+        },
+        {
+          "id": 92,
+          "kind": "bar",
+          "x": 410.0,
+          "y": 490.0,
+          "w": 200.0,
+          "h": 8.0,
+          "name": "",
+          "duration": 0.0
+        },
+        {
+          "id": 93,
+          "kind": "action",
+          "x": 110.0,
+          "y": 540.0,
+          "w": 120.0,
+          "h": 44.0,
+          "name": "Pay invoice",
+          "duration": 0.0
+        },
+        {
+          "id": 94,
+          "kind": "final",
+          "x": 157.0,
+          "y": 640.0,
+          "w": 26.0,
+          "h": 26.0,
+          "name": "",
+          "duration": 0.0
+        },
+        {
+          "id": 95,
+          "kind": "action",
+          "x": 110.0,
+          "y": 250.0,
+          "w": 131.0,
+          "h": 44.0,
+          "name": "Order rejected",
+          "duration": 0.0
+        },
+        {
+          "id": 96,
+          "kind": "flow_final",
+          "x": 157.0,
+          "y": 340.0,
+          "w": 26.0,
+          "h": 26.0,
+          "name": "",
+          "duration": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "id": 97,
+          "kind": "flow",
+          "from": 85,
+          "to": 86,
+          "label": "",
+          "ortho": false
+        },
+        {
+          "id": 98,
+          "kind": "flow",
+          "from": 86,
+          "to": 87,
+          "label": "",
+          "ortho": false
+        },
+        {
+          "id": 99,
+          "kind": "flow",
+          "from": 87,
+          "to": 88,
+          "label": "",
+          "ortho": false
+        },
+        {
+          "id": 100,
+          "kind": "flow",
+          "from": 88,
+          "to": 89,
+          "label": "[in stock]",
+          "ortho": false
+        },
+        {
+          "id": 101,
+          "kind": "flow",
+          "from": 88,
+          "to": 95,
+          "label": "[out of stock]",
+          "ortho": false
+        },
+        {
+          "id": 102,
+          "kind": "flow",
+          "from": 95,
+          "to": 96,
+          "label": "",
+          "ortho": false
+        },
+        {
+          "id": 103,
+          "kind": "flow",
+          "from": 89,
+          "to": 90,
+          "label": "",
+          "ortho": false
+        },
+        {
+          "id": 104,
+          "kind": "flow",
+          "from": 89,
+          "to": 91,
+          "label": "",
+          "ortho": false
+        },
+        {
+          "id": 105,
+          "kind": "flow",
+          "from": 90,
+          "to": 92,
+          "label": "",
+          "ortho": false
+        },
+        {
+          "id": 106,
+          "kind": "flow",
+          "from": 91,
+          "to": 92,
+          "label": "",
+          "ortho": false
+        },
+        {
+          "id": 107,
+          "kind": "flow",
+          "from": 92,
+          "to": 93,
+          "label": "",
+          "ortho": false
+        },
+        {
+          "id": 108,
+          "kind": "flow",
+          "from": 93,
+          "to": 94,
+          "label": "",
+          "ortho": false
+        }
+      ],
+      "view": {
+        "x": 60.0,
+        "y": 40.0,
+        "zoom": 1.0
+      }
+    },
+    {
+      "id": 109,
+      "name": "State Machine",
+      "type": "state_machine",
+      "nodes": [
+        {
+          "id": 110,
+          "kind": "initial",
+          "x": 80.0,
+          "y": 180.0,
+          "w": 26.0,
+          "h": 26.0,
+          "name": "",
+          "duration": 0.0
+        },
+        {
+          "id": 111,
+          "kind": "state",
+          "x": 180.0,
+          "y": 160.0,
+          "w": 130.0,
+          "h": 46.0,
+          "name": "Idle",
+          "duration": 0.0
+        },
+        {
+          "id": 112,
+          "kind": "state",
+          "x": 460.0,
+          "y": 140.0,
+          "w": 153.0,
+          "h": 92.0,
+          "name": "Ready",
+          "attrs": [
+            "entry / showMenu()",
+            "do / blinkLed()"
+          ],
+          "duration": 0.0
+        },
+        {
+          "id": 113,
+          "kind": "state",
+          "x": 460.0,
+          "y": 340.0,
+          "w": 156.0,
+          "h": 74.0,
+          "name": "Dispensing",
+          "attrs": [
+            "entry / releaseItem()"
+          ],
+          "duration": 0.0
+        },
+        {
+          "id": 114,
+          "kind": "choice",
+          "x": 260.0,
+          "y": 360.0,
+          "w": 34.0,
+          "h": 34.0,
+          "name": "",
+          "duration": 0.0
+        },
+        {
+          "id": 115,
+          "kind": "final",
+          "x": 120.0,
+          "y": 365.0,
+          "w": 26.0,
+          "h": 26.0,
+          "name": "",
+          "duration": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "id": 116,
+          "kind": "transition",
+          "from": 110,
+          "to": 111,
+          "label": "",
+          "ortho": false
+        },
+        {
+          "id": 117,
+          "kind": "transition",
+          "from": 111,
+          "to": 112,
+          "label": "insertCoin",
+          "ortho": false
+        },
+        {
+          "id": 118,
+          "kind": "transition",
+          "from": 112,
+          "to": 111,
+          "label": "cancel / refund()",
+          "ortho": false
+        },
+        {
+          "id": 119,
+          "kind": "transition",
+          "from": 112,
+          "to": 113,
+          "label": "select(item)",
+          "ortho": false
+        },
+        {
+          "id": 120,
+          "kind": "transition",
+          "from": 113,
+          "to": 114,
+          "label": "done",
+          "ortho": false
+        },
+        {
+          "id": 121,
+          "kind": "transition",
+          "from": 114,
+          "to": 111,
+          "label": "[stock > 0]",
+          "ortho": false
+        },
+        {
+          "id": 122,
+          "kind": "transition",
+          "from": 114,
+          "to": 115,
+          "label": "[stock == 0]",
+          "ortho": false
+        }
+      ],
+      "view": {
+        "x": 60.0,
+        "y": 40.0,
+        "zoom": 1.0
+      }
+    },
+    {
+      "id": 123,
+      "name": "Sequence Diagram",
+      "type": "sequence",
+      "nodes": [
+        {
+          "id": 124,
+          "kind": "actor_lifeline",
+          "x": 60.0,
+          "y": 40.0,
+          "w": 80.0,
+          "h": 490.0,
+          "name": "User",
+          "duration": 0.0
+        },
+        {
+          "id": 125,
+          "kind": "lifeline",
+          "x": 230.0,
+          "y": 40.0,
+          "w": 110.0,
+          "h": 490.0,
+          "name": ":WebUI",
+          "duration": 0.0
+        },
+        {
+          "id": 126,
+          "kind": "lifeline",
+          "x": 440.0,
+          "y": 40.0,
+          "w": 115.0,
+          "h": 490.0,
+          "name": ":AuthService",
+          "duration": 0.0
+        },
+        {
+          "id": 127,
+          "kind": "lifeline",
+          "x": 660.0,
+          "y": 40.0,
+          "w": 110.0,
+          "h": 490.0,
+          "name": ":Database",
+          "duration": 0.0
+        },
+        {
+          "id": 128,
+          "kind": "activation",
+          "x": 278.0,
+          "y": 150.0,
+          "w": 14.0,
+          "h": 280.0,
+          "name": "",
+          "duration": 0.0
+        },
+        {
+          "id": 129,
+          "kind": "activation",
+          "x": 490.5,
+          "y": 190.0,
+          "w": 14.0,
+          "h": 150.0,
+          "name": "",
+          "duration": 0.0
+        },
+        {
+          "id": 138,
+          "kind": "fragment",
+          "x": 30.0,
+          "y": 360.0,
+          "w": 400.0,
+          "h": 160.0,
+          "name": "alt",
+          "guards": [
+            "[token valid]",
+            "[else]"
+          ],
+          "duration": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "id": 130,
+          "kind": "sync",
+          "from": 124,
+          "to": 125,
+          "label": "login(user, pwd)",
+          "ortho": false,
+          "y": 150.0
+        },
+        {
+          "id": 131,
+          "kind": "sync",
+          "from": 125,
+          "to": 126,
+          "label": "authenticate(user, pwd)",
+          "ortho": false,
+          "y": 190.0
+        },
+        {
+          "id": 132,
+          "kind": "sync",
+          "from": 126,
+          "to": 127,
+          "label": "findUser(user)",
+          "ortho": false,
+          "y": 230.0
+        },
+        {
+          "id": 133,
+          "kind": "reply",
+          "from": 127,
+          "to": 126,
+          "label": "record",
+          "ortho": false,
+          "y": 270.0
+        },
+        {
+          "id": 134,
+          "kind": "sync",
+          "from": 126,
+          "to": 126,
+          "label": "verifyHash()",
+          "ortho": false,
+          "y": 290.0
+        },
+        {
+          "id": 135,
+          "kind": "reply",
+          "from": 126,
+          "to": 125,
+          "label": "token",
+          "ortho": false,
+          "y": 340.0
+        },
+        {
+          "id": 136,
+          "kind": "reply",
+          "from": 125,
+          "to": 124,
+          "label": "show dashboard",
+          "ortho": false,
+          "y": 410.0
+        },
+        {
+          "id": 137,
+          "kind": "reply",
+          "from": 125,
+          "to": 124,
+          "label": "show error",
+          "ortho": false,
+          "y": 490.0
+        }
+      ],
+      "view": {
+        "x": 60.0,
+        "y": 40.0,
+        "zoom": 1.0
+      }
+    },
+    {
+      "id": 139,
+      "name": "Communication Diagram",
+      "type": "communication",
+      "nodes": [
+        {
+          "id": 140,
+          "kind": "actor",
+          "x": 60.0,
+          "y": 120.0,
+          "w": 50.0,
+          "h": 86.0,
+          "name": "Client",
+          "duration": 0.0
+        },
+        {
+          "id": 141,
+          "kind": "object",
+          "x": 300.0,
+          "y": 100.0,
+          "w": 160.0,
+          "h": 46.0,
+          "name": ":OrderController",
+          "duration": 0.0
+        },
+        {
+          "id": 142,
+          "kind": "object",
+          "x": 640.0,
+          "y": 100.0,
+          "w": 160.0,
+          "h": 46.0,
+          "name": ":OrderRepository",
+          "duration": 0.0
+        },
+        {
+          "id": 143,
+          "kind": "object",
+          "x": 300.0,
+          "y": 300.0,
+          "w": 160.0,
+          "h": 46.0,
+          "name": ":Mailer",
+          "duration": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "id": 144,
+          "kind": "link",
+          "from": 140,
+          "to": 141,
+          "label": "1: submit(order)",
+          "ortho": false
+        },
+        {
+          "id": 145,
+          "kind": "link",
+          "from": 141,
+          "to": 142,
+          "label": "1.1: save(order)",
+          "ortho": false
+        },
+        {
+          "id": 146,
+          "kind": "link",
+          "from": 141,
+          "to": 143,
+          "label": "1.2: sendConfirmation()",
+          "ortho": false
+        }
+      ],
+      "view": {
+        "x": 60.0,
+        "y": 40.0,
+        "zoom": 1.0
+      }
+    },
+    {
+      "id": 147,
+      "name": "Interaction Overview",
+      "type": "interaction_overview",
+      "nodes": [
+        {
+          "id": 148,
+          "kind": "initial",
+          "x": 207.0,
+          "y": 40.0,
+          "w": 26.0,
+          "h": 26.0,
+          "name": "",
+          "duration": 0.0
+        },
+        {
+          "id": 149,
+          "kind": "interaction_ref",
+          "x": 120.0,
+          "y": 110.0,
+          "w": 180.0,
+          "h": 70.0,
+          "name": "Login",
+          "duration": 0.0
+        },
+        {
+          "id": 150,
+          "kind": "decision",
+          "x": 195.0,
+          "y": 230.0,
+          "w": 50.0,
+          "h": 50.0,
+          "name": "",
+          "duration": 0.0
+        },
+        {
+          "id": 151,
+          "kind": "interaction_ref",
+          "x": 20.0,
+          "y": 330.0,
+          "w": 180.0,
+          "h": 70.0,
+          "name": "Browse Catalog",
+          "duration": 0.0
+        },
+        {
+          "id": 152,
+          "kind": "interaction_ref",
+          "x": 260.0,
+          "y": 330.0,
+          "w": 180.0,
+          "h": 70.0,
+          "name": "Show Error",
+          "duration": 0.0
+        },
+        {
+          "id": 153,
+          "kind": "final",
+          "x": 207.0,
+          "y": 460.0,
+          "w": 26.0,
+          "h": 26.0,
+          "name": "",
+          "duration": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "id": 154,
+          "kind": "flow",
+          "from": 148,
+          "to": 149,
+          "label": "",
+          "ortho": false
+        },
+        {
+          "id": 155,
+          "kind": "flow",
+          "from": 149,
+          "to": 150,
+          "label": "",
+          "ortho": false
+        },
+        {
+          "id": 156,
+          "kind": "flow",
+          "from": 150,
+          "to": 151,
+          "label": "[ok]",
+          "ortho": false
+        },
+        {
+          "id": 157,
+          "kind": "flow",
+          "from": 150,
+          "to": 152,
+          "label": "[failed]",
+          "ortho": false
+        },
+        {
+          "id": 158,
+          "kind": "flow",
+          "from": 151,
+          "to": 153,
+          "label": "",
+          "ortho": false
+        },
+        {
+          "id": 159,
+          "kind": "flow",
+          "from": 152,
+          "to": 153,
+          "label": "",
+          "ortho": false
+        }
+      ],
+      "view": {
+        "x": 60.0,
+        "y": 40.0,
+        "zoom": 1.0
+      }
+    },
+    {
+      "id": 160,
+      "name": "Timing Diagram",
+      "type": "timing",
+      "nodes": [
+        {
+          "id": 161,
+          "kind": "timeline",
+          "x": 60.0,
+          "y": 60.0,
+          "w": 560.0,
+          "h": 160.0,
+          "name": "Sensor",
+          "attrs": [
+            "Active",
+            "Idle",
+            "Off"
+          ],
+          "text": "0 Off\n10 Idle\n25 Active\n60 Idle\n80 Off",
+          "duration": 100.0
+        },
+        {
+          "id": 162,
+          "kind": "timeline",
+          "x": 60.0,
+          "y": 250.0,
+          "w": 560.0,
+          "h": 160.0,
+          "name": "Controller",
+          "attrs": [
+            "Processing",
+            "Waiting"
+          ],
+          "text": "0 Waiting\n27 Processing\n55 Waiting",
+          "color": 3,
+          "duration": 100.0
+        }
+      ],
+      "edges": [
+        {
+          "id": 163,
+          "kind": "directed",
+          "from": 161,
+          "to": 162,
+          "label": "data ready",
+          "ortho": false
+        }
+      ],
+      "view": {
+        "x": 60.0,
+        "y": 40.0,
+        "zoom": 1.0
+      }
+    }
+  ],
+  "next_id": 163
+}

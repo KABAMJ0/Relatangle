@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Relatangle
+GenericName=UML Diagram Editor
+Comment=Design class, sequence, activity, state and all other UML diagrams
+Exec=relatangle %F
+Icon=io.github.kabamj0.Relatangle
+Terminal=false
+Categories=Development;GTK;GNOME;
+Keywords=UML;diagram;class;sequence;activity;state;use case;modeling;
+MimeType=application/x-relatangle-project;
+StartupNotify=true
+DBusActivatable=false

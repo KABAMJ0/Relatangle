@@ -1,0 +1,164 @@
+# Relatangle
+
+A native **GNOME** UML diagram editor written in **Rust** with **GTK4 + libadwaita**.
+It supports all **14 UML 2.5 diagram types**, checks diagrams against UML rules, and
+exports to PNG, SVG and PlantUML.
+
+![Relatangle editing a class diagram](docs/screenshots/class-diagram.png)
+
+| Sequence | Activity | State machine |
+|---|---|---|
+| ![](docs/screenshots/sequence-diagram.png) | ![](docs/screenshots/activity-diagram.png) | ![](docs/screenshots/state-machine.png) |
+
+## Diagram types
+
+| Structure | Behaviour | Interaction |
+|---|---|---|
+| Class · Object · Package · Component · Composite Structure · Deployment · Profile | Use Case · Activity · State Machine | Sequence · Communication · Interaction Overview · Timing |
+
+Each diagram type has its own element palette and relationship types, using standard UML notation:
+
+- **Class / object:** classes, abstract classes (italic name), interfaces, enumerations, instance specifications (underlined).
+  Visibility `+ - # ~`, `{static}` (underlined) and `{abstract}` (italic) features. Association, directed association,
+  aggregation ◇, composition ◆, generalization ▷, realization (dashed ▷), dependency and «use», each with multiplicities.
+- **Package:** packages with tabs, «import», «access», «merge», containment ⊕.
+- **Component / deployment:** components, provided interfaces (ball), required interfaces (socket), ports, artifacts,
+  3D nodes, «device», «executionEnvironment», «manifest», «deploy», communication paths.
+- **Composite structure:** structured classifiers, parts, ports, connectors, collaborations (dashed ellipse).
+- **Profile:** «stereotype» and «metaclass», with extensions drawn as a filled triangle.
+- **Use case:** actors, use cases, system boundary, «include», «extend», generalization.
+- **Activity:** initial and final nodes, flow final, actions, decision/merge, fork/join, object nodes, pins,
+  send signal, accept event, accept time event, swimlanes. Guards are shown as `[condition]`.
+- **State machine:** states with `entry/do/exit` activities, composite states, choice, junction, shallow (H) and
+  deep (H\*) history, entry and exit points, fork/join, final, terminate.
+- **Sequence:** lifelines, actor lifelines, activations, synchronous, asynchronous, reply, create and destroy
+  messages (with the ✕ destruction occurrence), self messages, combined fragments (`alt opt loop par break critical …`)
+  and `sd` frames.
+- **Communication:** links with numbered messages (`1.2: save()`) shown as arrows next to the link.
+- **Interaction overview:** interaction uses (`ref`), `sd` frames, decisions, fork/join.
+- **Timing:** state lifelines with a time axis.
+
+## UML rule checking
+
+- **While you draw:** a connection that UML doesn't allow is refused or corrected. For example, *generalization from a
+  class to an interface* becomes a realization, *actor → actor association* becomes a generalization, and flows into
+  an initial node are refused. A notification explains why.
+- **Validate (Ctrl+K):** checks the whole diagram, for example:
+  generalization cycles · more than one composite owner · decision branches without guards or with duplicate guards ·
+  fork/join shape · initial transitions with triggers · several initial pseudostates in one region · unreachable states ·
+  replies with no matching call · messages after a lifeline is destroyed or before it is created ·
+  activations that aren't on a lifeline · fragment operand counts · duplicate communication sequence numbers ·
+  stereotypes that extend nothing · disconnected actors and use cases.
+  Click a problem to jump to the element.
+
+## Features
+
+- Drag elements from the sidebar palette or double-click the canvas to add them.
+- Drag the **+** handle of a selected element to connect it. Drop on empty space to create and connect a new element.
+- Sequence diagrams: drag along a lifeline's dashed line to create a message, and drag messages up or down to reorder them.
+- Inspector panel to edit names, stereotypes, attributes, operations, guards, multiplicities, colours, routing and direction.
+- Undo and redo, copy, cut, paste and duplicate, box selection, align and distribute, snap to grid, orthogonal or straight connectors.
+- **Auto layout** (layered, swimlane-aware) and fit-to-window.
+- Several diagrams per project, in tabs. Projects are stored as readable JSON (`*.uml.json`) and autosaved.
+- Export to **PNG** (2×), **SVG** and **PlantUML** (light or dark).
+- Follows the system light/dark style. Adaptive layout for narrow windows.
+
+## Install on Fedora
+
+### Option 1: build and install from source
+
+```bash
+sudo dnf install rust cargo gcc gtk4-devel libadwaita-devel
+```
+
+```bash
+git clone https://github.com/KABAMJ0/Relatangle && cd Relatangle
+```
+
+```bash
+./install.sh
+```
+
+This installs to `~/.local` (use `sudo PREFIX=/usr/local ./install.sh` for a system-wide install). Relatangle then
+appears in GNOME Activities. Remove it with `./install.sh --uninstall`.
+
+### Option 2: build an RPM
+
+```bash
+sudo dnf install rpm-build rust cargo gcc gtk4-devel libadwaita-devel desktop-file-utils
+```
+
+```bash
+./scripts/build-rpm.sh
+```
+
+```bash
+sudo dnf install ~/rpmbuild/RPMS/x86_64/relatangle-*.rpm
+```
+
+GitHub Actions also builds the RPM in a Fedora container on every push (see the workflow artifacts). For tags
+named `v*`, the RPM is attached to the GitHub release.
+
+Requires GTK ≥ 4.12 and libadwaita ≥ 1.5 (Fedora 40 or newer).
+
+## Command line
+
+```bash
+relatangle project.uml.json
+```
+
+```bash
+relatangle --export project.uml.json 0 diagram.png
+```
+
+```bash
+relatangle --export-examples ./out
+```
+
+`--export` writes diagram number *N* (counting from 0) to `.png`, `.svg` or `.puml`; add `--light` for a light background.
+`--export-examples` renders an example of every diagram type. [`docs/all-diagrams.uml.json`](docs/all-diagrams.uml.json)
+is a ready-made project containing all 14.
+
+## Keyboard shortcuts
+
+| Keys | Action |
+|---|---|
+| Ctrl+N / Ctrl+Shift+N | New diagram / new project |
+| Ctrl+O / Ctrl+S / Ctrl+Shift+S | Open / save / save as |
+| Ctrl+Z / Ctrl+Shift+Z | Undo / redo |
+| Ctrl+C / X / V / D / A | Copy / cut / paste / duplicate / select all |
+| Delete | Delete selection |
+| R | Toggle relationship mode |
+| Ctrl+L | Auto layout |
+| Ctrl+K | Check UML rules |
+| Ctrl+U | PlantUML source |
+| Ctrl+E | Export PNG |
+| Ctrl+0 / Ctrl+1 / Ctrl+scroll | Fit / 100% / zoom |
+| F9 | Toggle sidebar |
+
+## All examples
+
+| | | |
+|---|---|---|
+| ![](docs/screenshots/example-01-class-diagram.png) | ![](docs/screenshots/example-02-object-diagram.png) | ![](docs/screenshots/example-03-package-diagram.png) |
+| ![](docs/screenshots/example-04-component-diagram.png) | ![](docs/screenshots/example-05-composite-structure.png) | ![](docs/screenshots/example-06-deployment-diagram.png) |
+| ![](docs/screenshots/example-07-profile-diagram.png) | ![](docs/screenshots/example-08-use-case-diagram.png) | ![](docs/screenshots/example-09-activity-diagram.png) |
+| ![](docs/screenshots/example-10-state-machine.png) | ![](docs/screenshots/example-11-sequence-diagram.png) | ![](docs/screenshots/example-12-communication-diagram.png) |
+| ![](docs/screenshots/example-13-interaction-overview.png) | ![](docs/screenshots/example-14-timing-diagram.png) | |
+
+## Project layout
+
+```
+src/main.rs       entry point, command-line export
+src/model.rs      element, relationship and diagram types (serde)
+src/render.rs     Cairo/Pango drawing of every UML shape, hit testing
+src/validate.rs   UML well-formedness rules (with unit tests)
+src/layout.rs     automatic layered layout
+src/puml.rs       PlantUML generation
+src/examples.rs   sample content for each diagram type
+src/ui.rs         GTK4 / libadwaita user interface
+```
+
+## License
+
+MIT

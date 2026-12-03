@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.kabamj0.Relatangle</id>
+  <name>Relatangle</name>
+  <summary>Design UML diagrams</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <launchable type="desktop-id">io.github.kabamj0.Relatangle.desktop</launchable>
+  <description>
+    <p>Relatangle is a native GNOME editor for all fourteen UML 2.5 diagram types:
+      class, object, package, component, composite structure, deployment, profile,
+      use case, activity, state machine, sequence, communication, interaction overview
+      and timing diagrams.</p>
+    <p>It checks your diagrams against UML rules, exports PNG, SVG and PlantUML, and
+      lays diagrams out automatically.</p>
+  </description>
+  <url type="homepage">https://github.com/KABAMJ0/Relatangle</url>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/KABAMJ0/Relatangle/main/docs/screenshots/class-diagram.png</image>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="1.0.0" date="2026-12-03"/>
+  </releases>
+</component>
