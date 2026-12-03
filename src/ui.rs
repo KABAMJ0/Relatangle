@@ -4237,10 +4237,17 @@ pub fn bench(path: &std::path::Path, idx: usize) -> Result<(), String> {
     let fp = time(&mut || {
         let _ = content_fp(d);
     });
+    // dragging an element: element sizes are re-measured and the change check runs every frame
+    let drag = time(&mut || {
+        d.nodes[0].x += 1.0;
+        render::prepare(d);
+        let _ = content_fp(d);
+    });
     println!("{} elements, {} relationships, viewport {}x{}", d.nodes.len(), d.edges.len(), w, h);
     println!("old renderer, every frame (full CPU redraw):  {:7.2} ms  -> max {:.0} fps", full, 1000.0 / full);
     println!("new renderer, panning frame (change check):   {:7.2} ms  (tiles reused, GPU composites)", fp);
     println!("new renderer, one new {}px tile:              {:7.2} ms  (only when new area scrolls in)", canvas::TILE, per_tile);
+    println!("new renderer, dragging an element (CPU part): {:7.2} ms  (+ live layer for the dragged item)", drag);
     Ok(())
 }
 
