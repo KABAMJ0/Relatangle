@@ -10,7 +10,7 @@ use gtk::glib;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{cairo, gdk};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::Hasher;
 use std::time::{Duration, Instant};
@@ -28,6 +28,10 @@ mod imp {
     #[derive(Default)]
     pub struct Canvas {
         pub draw: RefCell<Option<DrawFn>>,
+        /// Minimum time between frames (frame-rate cap), None = follow the display.
+        pub min_interval: Cell<Option<Duration>>,
+        pub last_frame: Cell<Option<Instant>>,
+        pub pending: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -41,6 +45,7 @@ mod imp {
 
     impl WidgetImpl for Canvas {
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            self.last_frame.set(Some(Instant::now()));
             if let Some(f) = self.draw.borrow().as_ref() {
                 f(&self.obj(), snapshot);
             }
@@ -65,6 +70,33 @@ impl Default for Canvas {
 impl Canvas {
     pub fn set_draw(&self, f: impl Fn(&Canvas, &gtk::Snapshot) + 'static) {
         *self.imp().draw.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Cap the frame rate (power saver), or None to draw at the display's refresh rate.
+    pub fn set_max_fps(&self, fps: Option<u32>) {
+        self.imp().min_interval.set(fps.map(|f| Duration::from_secs_f64(1.0 / f.max(1) as f64)));
+    }
+
+    /// Ask for a new frame, respecting the frame-rate cap: requests arriving sooner than
+    /// the cap allows are merged into one frame drawn when the interval has passed.
+    pub fn request_draw(&self) {
+        let imp = self.imp();
+        let Some(min) = imp.min_interval.get() else {
+            self.queue_draw();
+            return;
+        };
+        let since = imp.last_frame.get().map_or(min, |t| t.elapsed());
+        if since >= min {
+            self.queue_draw();
+        } else if !imp.pending.replace(true) {
+            let w = self.downgrade();
+            glib::timeout_add_local_once(min - since, move || {
+                if let Some(c) = w.upgrade() {
+                    c.imp().pending.set(false);
+                    c.queue_draw();
+                }
+            });
+        }
     }
 
     /// Device pixels per logical pixel (fractional scaling aware).

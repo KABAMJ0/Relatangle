@@ -38,6 +38,8 @@ pub struct Layout {
     pub show_minimap: bool,
     /// Frame-rate / render-time overlay on the canvas.
     pub show_fps: bool,
+    /// Cap the canvas at 30 fps and skip background pre-rendering.
+    pub power_saver: bool,
 }
 
 impl Default for Layout {
@@ -54,6 +56,7 @@ impl Default for Layout {
             show_grid: true,
             show_minimap: true,
             show_fps: false,
+            power_saver: true,
         }
     }
 }

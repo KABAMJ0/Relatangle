@@ -644,6 +644,7 @@ pub fn build(gapp: &adw::Application, open_file: Option<PathBuf>) {
     let s2 = gio::Menu::new();
     s2.append(Some("Toggle Light / Dark"), Some("win.toggle-theme"));
     s2.append(Some("Layout…"), Some("win.layout"));
+    s2.append(Some("Power Saver (30 fps)"), Some("win.power-saver"));
     s2.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
     s2.append(Some("About Relatangle"), Some("win.about"));
     main_menu.append_section(None, &s2);
@@ -997,7 +998,7 @@ fn redraw(app: &A) {
         toast(app, &n);
     }
     if let Some(a) = active_area(app) {
-        a.queue_draw();
+        a.request_draw();
     }
     let Ok(st) = app.st.try_borrow() else { return };
     if let Some(d) = st.d() {
@@ -1322,6 +1323,7 @@ fn make_canvas(app: &A, did: u64) -> canvas::Canvas {
     {
         let a = app.clone();
         area.set_draw(move |w, sn| snapshot_canvas(&a, did, w, sn));
+        area.set_max_fps(app.layout.borrow().power_saver.then_some(30));
     }
 
     // primary drag: select / move / connect / pan
@@ -2781,6 +2783,18 @@ fn setup_actions(app: &A) {
         }
     });
     action(app, "layout", &["<Ctrl>comma"], layout_dialog);
+    {
+        let on = app.layout.borrow().power_saver;
+        let act = gio::SimpleAction::new_stateful("power-saver", None, &on.to_variant());
+        let a = app.clone();
+        act.connect_activate(move |act, _| {
+            let on = !act.state().and_then(|v| v.get::<bool>()).unwrap_or(true);
+            act.set_state(&on.to_variant());
+            update_layout(&a, |l| l.power_saver = on);
+            toast(&a, if on { "Power saver on: canvas capped at 30 fps" } else { "Power saver off: canvas follows your display's refresh rate" });
+        });
+        app.window.add_action(&act);
+    }
     action(app, "zoom-selection", &["<Ctrl>2"], |a| fit_to(a, true));
     action(app, "copy-image", &["<Ctrl><Shift>c"], copy_image);
     action(app, "clear-recent", &[], |a| {
@@ -3387,8 +3401,12 @@ pub fn examples_project() -> Project {
 /// Place every movable part of the window according to the saved layout.
 fn apply_layout(app: &A) {
     let l = app.layout.borrow().clone();
+    let cap = l.power_saver.then_some(30);
+    for c in app.canvases.borrow().values() {
+        c.set_max_fps(cap);
+    }
     if let Some(a) = active_area(app) {
-        a.queue_draw();
+        a.request_draw();
     }
 
     app.split.set_sidebar_position(if l.sidebar_right { gtk::PackType::End } else { gtk::PackType::Start });
@@ -3760,7 +3778,7 @@ fn snapshot_canvas(app: &A, did: u64, wdg: &canvas::Canvas, sn: &gtk::Snapshot) 
     let scale = wdg.device_scale();
     let layout = app.layout.borrow().clone();
     let (Ok(mut stg), Ok(mut engines)) = (app.st.try_borrow_mut(), app.engines.try_borrow_mut()) else {
-        wdg.queue_draw();
+        wdg.request_draw();
         return;
     };
     let st = &mut *stg;
@@ -3858,7 +3876,7 @@ fn snapshot_canvas(app: &A, did: u64, wdg: &canvas::Canvas, sn: &gtk::Snapshot) 
         for ((i, j), tex) in tiles {
             sn.append_texture(tex, &rect(*i as f64 * t * f, *j as f64 * t * f, t * f, t * f));
         }
-        wdg.queue_draw();
+        wdg.request_draw();
     }
     sn.restore();
 
@@ -3917,9 +3935,10 @@ fn snapshot_canvas(app: &A, did: u64, wdg: &canvas::Canvas, sn: &gtk::Snapshot) 
         let p = Paint { t: theme, icon: false, sel_edge: None };
         text(&cr, &p, &s, 16.0, 20.0, render::SMALL, C(1.0, 1.0, 1.0, 1.0), Al::L);
         // keep measuring while the overlay is visible
-        wdg.queue_draw();
+        wdg.request_draw();
     }
-    let need_prefetch = is_active && !eng.pending.is_empty();
+    // power saver: no background work, tiles are rendered only when they come into view
+    let need_prefetch = is_active && !layout.power_saver && !eng.pending.is_empty();
     drop(engines);
     drop(stg);
     if need_prefetch {

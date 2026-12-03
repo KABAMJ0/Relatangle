@@ -95,8 +95,10 @@ Measured on a 600-element / 500-relationship class diagram (`relatangle --bench 
 | New renderer, panning | 0.44 ms |
 | New renderer, one newly visible tile | 0.97 ms |
 
-The frame rate follows your monitor's refresh rate (vsync), so 120/144 Hz screens get 120/144 fps. Turn on
-**Layout… → Performance overlay** to see fps and render time live.
+**Power saver** (main menu → *Power Saver (30 fps)*) is **on by default**: the canvas is capped at 30 fps and
+nothing is pre-rendered in the background, which is plenty for diagramming and easy on laptop batteries. Turn it
+off for full speed: the frame rate then follows your monitor's refresh rate (vsync), so 120/144 Hz screens get
+120/144 fps. Turn on **Layout… → Performance overlay** to see fps and render time live.
 
 ## Install on Fedora
 
