@@ -1,4 +1,8 @@
-# Relatangle
+<p align="center">
+  <img src="data/icons/io.github.kabamj0.Relatangle.svg" alt="Relatangle icon" width="128" height="128">
+</p>
+
+<h1 align="center">Relatangle</h1>
 
 A native **GNOME** UML diagram editor written in **Rust** with **GTK4 + libadwaita**, for Linux and Windows.
 It supports all **14 UML 2.5 diagram types**, checks diagrams against UML rules, and
