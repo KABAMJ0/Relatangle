@@ -87,13 +87,17 @@ The canvas uses both the CPU and the GPU:
   tiles are scaled by the GPU until the sharp ones are ready. Tiles around the viewport are pre-rendered when idle,
   and old tiles are dropped so memory stays bounded.
 
-Measured on a 600-element / 500-relationship class diagram (`relatangle --bench <project>`):
+Element sizes are cached and only re-measured when an element's text changes, and changes are detected with a
+fast hash, so dragging stays cheap however big the diagram is. Measured with `relatangle --bench <project>`
+(CPU time per frame):
 
-| | CPU time per frame |
-|---|---|
-| Old renderer (full redraw every frame) | 59.7 ms (≈ 17 fps max) |
-| New renderer, panning | 0.44 ms |
-| New renderer, one newly visible tile | 0.97 ms |
+| | 600 elements | 3,000 elements |
+|---|---|---|
+| Old renderer (full redraw every frame) | 64 ms (≈ 16 fps) | 304 ms (≈ 3 fps) |
+| Panning | 0.05 ms | 0.29 ms |
+| Dragging an element | 0.13 ms | 0.84 ms |
+| A newly visible 512 px tile | 1.0 ms | 1.7 ms |
+| Minimap refresh after an edit | 1.0 ms | 4.3 ms |
 
 **Power saver** (main menu → *Power Saver (30 fps)*) is **on by default**: the canvas is capped at 30 fps and
 nothing is pre-rendered in the background, which is plenty for diagramming and easy on laptop batteries. Turn it

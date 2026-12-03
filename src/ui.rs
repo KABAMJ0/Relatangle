@@ -3720,7 +3720,7 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> gtk::graphene::Rect {
 }
 
 fn content_fp(d: &Diagram) -> u64 {
-    canvas::fingerprint(&d.nodes, d.dtype as u64) ^ canvas::fingerprint(&d.edges, 0x5eed).rotate_left(17)
+    render::diagram_hash(d, &|_| true, &|_| true)
 }
 
 /// Items being dragged right now: drawn every frame in a live layer, left out of the tiles.
@@ -3817,9 +3817,7 @@ fn snapshot_canvas(app: &A, did: u64, wdg: &canvas::Canvas, sn: &gtk::Snapshot) 
     let content = if ex_nodes.is_empty() && ex_edges.is_empty() {
         eng.prep_fp
     } else {
-        canvas::fingerprint(d.nodes.iter().filter(|n| !ex_nodes.contains(&n.id)), d.dtype as u64)
-            ^ canvas::fingerprint(d.edges.iter().filter(|e| !ex_edges.contains(&e.id)), 0x5eed).rotate_left(17)
-            ^ 0x9e37_79b9
+        render::diagram_hash(d, &|n| !ex_nodes.contains(&n.id), &|e| !ex_edges.contains(&e.id)) ^ 0x9e37_79b9
     };
     let key = canvas::TileKey::new(content, v.zoom, scale, st.dark);
     let prev = eng.params.clone();
@@ -4005,22 +4003,8 @@ impl Engine {
         let key = (self.prep_fp, dark, scale.to_bits());
         if self.mini.as_ref().map_or(true, |m| m.key != key) && (idle || self.mini.is_none()) {
             // re-render (outline only, no text) when content settles
-            let Some((bx, by, bw, bh)) = render::bounds(d) else { return };
-            let pad = 40.0;
-            let world = [bx - pad, by - pad, bx + bw + pad, by + bh + pad];
-            let (ww, wh) = (world[2] - world[0], world[3] - world[1]);
-            let k = (MINI_W / ww).min(MINI_H / wh);
-            let (pw, ph) = (((ww * k * scale).ceil() as i32).max(1), ((wh * k * scale).ceil() as i32).max(1));
-            let tex = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, pw, ph).ok().and_then(|surf| {
-                {
-                    let cr = gtk::cairo::Context::new(&surf).ok()?;
-                    cr.scale(k * scale, k * scale);
-                    cr.translate(-world[0], -world[1]);
-                    render::draw_diagram(&cr, &Paint { t: theme, icon: true, sel_edge: None }, d);
-                }
-                canvas::texture_from_surface(surf)
-            });
-            self.mini = Some(Minimap { key, tex, world, k, rect: [0.0; 4] });
+            let Some(m) = render_minimap(d, theme, scale, key) else { return };
+            self.mini = Some(m);
         }
         let Some(m) = self.mini.as_mut() else { return };
         let (mw, mh) = ((m.world[2] - m.world[0]) * m.k, (m.world[3] - m.world[1]) * m.k);
@@ -4238,16 +4222,23 @@ pub fn bench(path: &std::path::Path, idx: usize) -> Result<(), String> {
         let _ = content_fp(d);
     });
     // dragging an element: element sizes are re-measured and the change check runs every frame
+    let moving: HashSet<u64> = [d.nodes[0].id].into();
     let drag = time(&mut || {
         d.nodes[0].x += 1.0;
         render::prepare(d);
         let _ = content_fp(d);
+        let _ = render::diagram_hash(d, &|n| !moving.contains(&n.id), &|e| !moving.contains(&e.from) && !moving.contains(&e.to));
+    });
+    // minimap: the whole diagram, outlines only, ~200x140 px
+    let mini = time(&mut || {
+        let _ = render_minimap(d, theme, 1.0, (0, true, 0));
     });
     println!("{} elements, {} relationships, viewport {}x{}", d.nodes.len(), d.edges.len(), w, h);
     println!("old renderer, every frame (full CPU redraw):  {:7.2} ms  -> max {:.0} fps", full, 1000.0 / full);
     println!("new renderer, panning frame (change check):   {:7.2} ms  (tiles reused, GPU composites)", fp);
     println!("new renderer, one new {}px tile:              {:7.2} ms  (only when new area scrolls in)", canvas::TILE, per_tile);
     println!("new renderer, dragging an element (CPU part): {:7.2} ms  (+ live layer for the dragged item)", drag);
+    println!("minimap refresh (after an edit):              {:7.2} ms", mini);
     Ok(())
 }
 
@@ -4396,5 +4387,75 @@ fn copy_image(app: &A) {
             toast(app, &format!("{} copied as image", what));
         }
         None => toast(app, "Could not render the image"),
+    }
+}
+
+/// Draw the whole diagram as a small outline picture for the minimap.
+fn render_minimap(d: &Diagram, theme: Theme, scale: f64, key: (u64, bool, u64)) -> Option<Minimap> {
+    let (bx, by, bw, bh) = render::bounds(d)?;
+    let pad = 40.0;
+    let world = [bx - pad, by - pad, bx + bw + pad, by + bh + pad];
+    let (ww, wh) = (world[2] - world[0], world[3] - world[1]);
+    let k = (MINI_W / ww).min(MINI_H / wh);
+    let (pw, ph) = (((ww * k * scale).ceil() as i32).max(1), ((wh * k * scale).ceil() as i32).max(1));
+    let tex = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, pw, ph).ok().and_then(|surf| {
+        {
+            let cr = gtk::cairo::Context::new(&surf).ok()?;
+            cr.scale(k * scale, k * scale);
+            cr.translate(-world[0], -world[1]);
+            draw_minimap_shapes(&cr, d, theme, k * scale);
+        }
+        canvas::texture_from_surface(surf)
+    });
+    Some(Minimap { key, tex, world, k, rect: [0.0; 4] })
+}
+
+/// Simplified drawing for the overview: boxes with their colour band, containers as outlines and
+/// straight connector lines. At minimap size details are invisible, and this is ~50× cheaper.
+fn draw_minimap_shapes(cr: &gtk::cairo::Context, d: &Diagram, theme: Theme, px: f64) {
+    let one = 1.0 / px; // one device pixel in world units
+    let map: HashMap<u64, &Node> = d.nodes.iter().map(|n| (n.id, n)).collect();
+    // connectors
+    set(cr, theme.edge.a(0.55));
+    cr.set_line_width(one);
+    for e in &d.edges {
+        if let (Some(a), Some(b)) = (map.get(&e.from), map.get(&e.to)) {
+            match e.y {
+                Some(y) => {
+                    cr.move_to(a.cx(), y);
+                    cr.line_to(b.cx(), y);
+                }
+                None => {
+                    cr.move_to(a.cx(), a.cy());
+                    cr.line_to(b.cx(), b.cy());
+                }
+            }
+        }
+    }
+    cr.stroke().ok();
+    // containers: outlines
+    set(cr, theme.container_border.a(0.7));
+    for n in d.nodes.iter().filter(|n| n.kind.container()) {
+        cr.rectangle(n.x, n.y, n.w, n.h);
+    }
+    cr.stroke().ok();
+    // elements: body + colour band (one fill per colour keeps it cheap)
+    set(cr, theme.node);
+    for n in d.nodes.iter().filter(|n| !n.kind.container()) {
+        cr.rectangle(n.x, n.y, n.w.max(one), n.h.max(one));
+    }
+    cr.fill().ok();
+    let mut by_color: HashMap<u64, (C, Vec<&Node>)> = HashMap::new();
+    for n in d.nodes.iter().filter(|n| !n.kind.container()) {
+        let c = render::accent(n);
+        let key = (c.0 * 255.0) as u64 | ((c.1 * 255.0) as u64) << 8 | ((c.2 * 255.0) as u64) << 16;
+        by_color.entry(key).or_insert((c, vec![])).1.push(n);
+    }
+    for (_, (c, ns)) in by_color {
+        set(cr, c);
+        for n in ns {
+            cr.rectangle(n.x, n.y, n.w.max(one), (n.h * 0.3).min(36.0).max(one).min(n.h.max(one)));
+        }
+        cr.fill().ok();
     }
 }

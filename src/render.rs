@@ -3,6 +3,7 @@ use crate::model::*;
 use gtk::cairo::Context;
 use gtk::pango;
 use pango::prelude::*;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
@@ -366,7 +367,120 @@ fn package_tab_w(n: &Node) -> f64 {
     (measure(&n.name, BOLD).0 + 26.0).max(70.0)
 }
 
+// ───────────────────────────── fast hashing & size cache ─────────────────────────────
+
+/// Small, fast non-cryptographic hasher (FxHash) for change detection and caches.
+#[derive(Default, Clone, Copy)]
+pub struct Fx(u64);
+
+impl std::hash::Hasher for Fx {
+    fn write(&mut self, bytes: &[u8]) {
+        let mut c = bytes.chunks_exact(8);
+        for w in &mut c {
+            self.add(u64::from_le_bytes(w.try_into().unwrap()));
+        }
+        for &b in c.remainder() {
+            self.add(b as u64);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.add(v);
+    }
+    fn write_u8(&mut self, v: u8) {
+        self.add(v as u64);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.add(v as u64);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Fx {
+    #[inline]
+    fn add(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+/// Hash of everything that affects how a node looks (geometry, text, colour…).
+pub fn hash_node(h: &mut Fx, n: &Node) {
+    use std::hash::Hash;
+    n.id.hash(h);
+    n.kind.hash(h);
+    for f in [n.x, n.y, n.w, n.h, n.duration] {
+        f.to_bits().hash(h);
+    }
+    n.name.hash(h);
+    n.stereotype.hash(h);
+    n.attrs.hash(h);
+    n.methods.hash(h);
+    n.text.hash(h);
+    n.guards.hash(h);
+    n.color.hash(h);
+}
+
+/// Hash of everything that affects how an edge looks.
+pub fn hash_edge(h: &mut Fx, e: &Edge) {
+    use std::hash::Hash;
+    e.id.hash(h);
+    e.kind.hash(h);
+    e.from.hash(h);
+    e.to.hash(h);
+    e.label.hash(h);
+    e.src_mult.hash(h);
+    e.tgt_mult.hash(h);
+    e.ortho.hash(h);
+    e.y.map(f64::to_bits).hash(h);
+}
+
+/// Content fingerprint of the drawable parts of a diagram (no allocation, no formatting).
+pub fn diagram_hash(d: &Diagram, node_ok: &dyn Fn(&Node) -> bool, edge_ok: &dyn Fn(&Edge) -> bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = Fx::default();
+    d.dtype.hash(&mut h);
+    for n in d.nodes.iter().filter(|n| node_ok(n)) {
+        hash_node(&mut h, n);
+    }
+    h.write_u64(u64::MAX);
+    for e in d.edges.iter().filter(|e| edge_ok(e)) {
+        hash_edge(&mut h, e);
+    }
+    h.finish()
+}
+
+thread_local! {
+    /// Minimum node sizes keyed by (kind, text): measuring text with Pango is the costly part
+    /// of layout, and while elements are dragged around their text doesn't change.
+    static SIZE_CACHE: RefCell<HashMap<u64, (f64, f64)>> = RefCell::new(HashMap::new());
+}
+
 fn min_size(n: &Node) -> (f64, f64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = Fx::default();
+    n.kind.hash(&mut h);
+    n.name.hash(&mut h);
+    n.stereotype.hash(&mut h);
+    n.attrs.hash(&mut h);
+    n.methods.hash(&mut h);
+    n.text.hash(&mut h);
+    let key = h.finish();
+    if let Some(s) = SIZE_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return s;
+    }
+    let s = measure_min_size(n);
+    SIZE_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() > 100_000 {
+            c.clear();
+        }
+        c.insert(key, s);
+    });
+    s
+}
+
+fn measure_min_size(n: &Node) -> (f64, f64) {
     use NK::*;
     let (tw, th) = measure(&n.name, BODY);
     match n.kind {
@@ -1436,5 +1550,45 @@ pub fn edge_hit(d: &Diagram, e: &Edge, map: &HashMap<u64, &Node>, p: Pt, tol: f6
         pts.windows(2).any(|w| seg_dist(p, w[0], w[1]) <= tol)
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::*;
+
+    /// If a field is added to Node or Edge, it must be added to hash_node / hash_edge too,
+    /// otherwise the canvas would not notice when it changes.
+    #[test]
+    fn hash_covers_every_field() {
+        let n = serde_json::to_value(Node {
+            id: 1, kind: NK::Class, x: 1.0, y: 1.0, w: 1.0, h: 1.0, name: "a".into(), stereotype: "s".into(),
+            attrs: vec!["a".into()], methods: vec!["m".into()], text: "t".into(), guards: vec!["g".into()],
+            color: Some(1), duration: 1.0,
+        })
+        .unwrap();
+        let mut keys: Vec<_> = n.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["attrs", "color", "duration", "guards", "h", "id", "kind", "methods", "name", "stereotype", "text", "w", "x", "y"]);
+        let e = serde_json::to_value(Edge {
+            id: 1, kind: EK::Association, from: 1, to: 2, label: "l".into(), src_mult: "1".into(), tgt_mult: "*".into(), ortho: true, y: Some(1.0),
+        })
+        .unwrap();
+        let mut keys: Vec<_> = e.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["from", "id", "kind", "label", "ortho", "src_mult", "tgt_mult", "to", "y"]);
+    }
+
+    #[test]
+    fn hash_sees_moves_and_text() {
+        let mut d: Diagram = serde_json::from_str(r#"{"id":1,"name":"d","type":"class","nodes":[{"id":1,"kind":"class","x":0,"y":0,"name":"A"}],"edges":[]}"#).unwrap();
+        let all = |_: &Node| true;
+        let alle = |_: &Edge| true;
+        let h0 = diagram_hash(&d, &all, &alle);
+        d.nodes[0].x = 5.0;
+        let h1 = diagram_hash(&d, &all, &alle);
+        d.nodes[0].name = "B".into();
+        let h2 = diagram_hash(&d, &all, &alle);
+        assert!(h0 != h1 && h1 != h2 && h0 != h2);
     }
 }

@@ -12,7 +12,6 @@ use gtk::subclass::prelude::*;
 use gtk::{cairo, gdk};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::hash::Hasher;
 use std::time::{Duration, Instant};
 
 /// Tile edge in device pixels.
@@ -107,31 +106,6 @@ impl Canvas {
             .filter(|s| *s > 0.0)
             .unwrap_or(self.scale_factor() as f64)
     }
-}
-
-// ───────────────────────────── change detection ─────────────────────────────
-
-struct HashWriter(std::collections::hash_map::DefaultHasher);
-
-impl std::io::Write for HashWriter {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.write(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Cheap content fingerprint: streams the serialised items into a hasher (no allocation).
-pub fn fingerprint<'a, T: serde::Serialize + 'a>(items: impl IntoIterator<Item = &'a T>, salt: u64) -> u64 {
-    let mut w = HashWriter(Default::default());
-    w.0.write_u64(salt);
-    for it in items {
-        let _ = serde_json::to_writer(&mut w, it);
-        w.0.write_u8(0);
-    }
-    w.0.finish()
 }
 
 // ───────────────────────────── textures ─────────────────────────────
@@ -283,15 +257,6 @@ mod tests {
         // 1000 logical px wide starting at -10 with 256 px tiles: tiles -1..=3
         assert_eq!(tile_range(-10.0, 0.0, 990.0, 256.0, 256.0), (-1, 0, 3, 0));
         assert_eq!(tile_range(0.0, 0.0, 512.0, 512.0, 256.0), (0, 0, 1, 1));
-    }
-
-    #[test]
-    fn fingerprint_changes_with_content() {
-        let a = vec![1u32, 2, 3];
-        let b = vec![1u32, 2, 4];
-        assert_eq!(fingerprint(&a, 0), fingerprint(&a, 0));
-        assert_ne!(fingerprint(&a, 0), fingerprint(&b, 0));
-        assert_ne!(fingerprint(&a, 0), fingerprint(&a, 1));
     }
 
     #[test]
