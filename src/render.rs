@@ -1278,28 +1278,85 @@ pub fn draw_order(d: &Diagram) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
 }
 
 pub fn draw_diagram(cr: &Context, p: &Paint, d: &Diagram) {
+    draw_diagram_where(cr, p, d, None, &|_| true, &|_| true);
+}
+
+/// World-space margin around a node that its drawing may reach (labels under actors, pins, shadows…).
+pub const NODE_MARGIN: f64 = 60.0;
+/// World-space margin around an edge's path for its labels, multiplicities and markers.
+pub const EDGE_MARGIN: f64 = 90.0;
+
+/// Extent [x0, y0, x1, y1] a node may paint into.
+pub fn node_extent(n: &Node) -> [f64; 4] {
+    [n.x - NODE_MARGIN, n.y - NODE_MARGIN, n.x + n.w + NODE_MARGIN, n.y + n.h + NODE_MARGIN]
+}
+
+/// Extent [x0, y0, x1, y1] an edge may paint into.
+pub fn edge_extent(d: &Diagram, e: &Edge, map: &HashMap<u64, &Node>) -> Option<[f64; 4]> {
+    let pts = edge_points(d, e, map)?;
+    let mut r = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    for q in &pts {
+        r = [r[0].min(q.x), r[1].min(q.y), r[2].max(q.x), r[3].max(q.y)];
+    }
+    Some([r[0] - EDGE_MARGIN, r[1] - EDGE_MARGIN, r[2] + EDGE_MARGIN, r[3] + EDGE_MARGIN])
+}
+
+pub fn intersects(a: &[f64; 4], b: &[f64; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+/// Draw the diagram in UML stacking order, skipping anything outside `clip` (world coordinates)
+/// and anything the filters reject. Returns how many items were drawn.
+pub fn draw_diagram_where(
+    cr: &Context,
+    p: &Paint,
+    d: &Diagram,
+    clip: Option<[f64; 4]>,
+    node_ok: &dyn Fn(&Node) -> bool,
+    edge_ok: &dyn Fn(&Edge) -> bool,
+) -> usize {
     let map: HashMap<u64, &Node> = d.nodes.iter().map(|n| (n.id, n)).collect();
     let (conts, regular, frags) = draw_order(d);
+    let mut drawn = 0;
+    let node = |i: usize, drawn: &mut usize| {
+        let n = &d.nodes[i];
+        if node_ok(n) && clip.map_or(true, |c| intersects(&c, &node_extent(n))) {
+            draw_node(cr, p, n);
+            *drawn += 1;
+        }
+    };
+    let edges = |drawn: &mut usize| {
+        for e in &d.edges {
+            if !edge_ok(e) {
+                continue;
+            }
+            if let Some(c) = clip {
+                match edge_extent(d, e, &map) {
+                    Some(x) if intersects(&c, &x) => {}
+                    _ => continue,
+                }
+            }
+            draw_edge(cr, p, d, e, &map);
+            *drawn += 1;
+        }
+    };
     for i in conts {
-        draw_node(cr, p, &d.nodes[i]);
+        node(i, &mut drawn);
     }
     let seq = d.dtype == DT::Sequence;
     if !seq {
-        for e in &d.edges {
-            draw_edge(cr, p, d, e, &map);
-        }
+        edges(&mut drawn);
     }
     for i in regular {
-        draw_node(cr, p, &d.nodes[i]);
+        node(i, &mut drawn);
     }
     if seq {
-        for e in &d.edges {
-            draw_edge(cr, p, d, e, &map);
-        }
+        edges(&mut drawn);
     }
     for i in frags {
-        draw_node(cr, p, &d.nodes[i]);
+        node(i, &mut drawn);
     }
+    drawn
 }
 
 /// Bounding box of everything in the diagram (x, y, w, h).

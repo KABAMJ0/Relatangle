@@ -1,6 +1,7 @@
 // Release builds on Windows are GUI programs (no console window pops up).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod canvas;
 mod examples;
 mod layout;
 mod model;
@@ -30,6 +31,16 @@ fn main() -> glib::ExitCode {
         }
         println!("{} issue(s)", bad);
         return glib::ExitCode::SUCCESS;
+    }
+    if args.len() >= 3 && args[1] == "--bench" {
+        let idx = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+        return match ui::bench(std::path::Path::new(&args[2]), idx) {
+            Ok(_) => glib::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                glib::ExitCode::FAILURE
+            }
+        };
     }
     if args.len() >= 2 && args[1].starts_with("--export") {
         let dark = !args.iter().any(|a| a == "--light");

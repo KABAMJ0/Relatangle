@@ -1,4 +1,5 @@
 //! GTK4 / libadwaita user interface.
+use crate::canvas;
 use crate::examples;
 use crate::layout;
 use crate::model::*;
@@ -9,10 +10,10 @@ use crate::validate::{self, Severity, Target};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const APP_ID: &str = "io.github.kabamj0.Relatangle";
 const OPERATORS: [&str; 12] =
@@ -29,6 +30,18 @@ enum Drag {
     Msg { id: u64, y0: f64, changed: bool },
     Connect { from: u64, y: f64 },
     Marquee,
+    /// Dragging inside the minimap (screen coordinates of the press).
+    Mini { sx: f64, sy: f64 },
+}
+
+/// An alignment guide shown while moving: a vertical (x = pos) or horizontal (y = pos)
+/// line from `a` to `b` in world coordinates.
+#[derive(Clone, Copy, Debug)]
+struct Guide {
+    vertical: bool,
+    pos: f64,
+    a: f64,
+    b: f64,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -62,6 +75,9 @@ pub struct State {
     autosave_pending: bool,
     dark: bool,
     notice: Option<String>,
+    guides: Vec<Guide>,
+    /// Space held: primary drag pans the canvas.
+    space_pan: bool,
 }
 
 fn has_connect_handle(n: &Node, dt: DT) -> bool {
@@ -374,6 +390,10 @@ impl State {
     }
 
     fn paste(&mut self) {
+        self.paste_off(30.0);
+    }
+
+    fn paste_off(&mut self, off: f64) {
         let Some((nodes, edges)) = self.clipboard.clone() else { return };
         self.push_hist();
         let mut map = HashMap::new();
@@ -382,8 +402,8 @@ impl State {
             let id = self.project.gen_id();
             map.insert(n.id, id);
             n.id = id;
-            n.x += 30.0;
-            n.y += 30.0;
+            n.x += off;
+            n.y += off;
             new_nodes.push(n);
         }
         let mut new_edges = vec![];
@@ -392,7 +412,7 @@ impl State {
             e.from = map[&e.from];
             e.to = map[&e.to];
             if let Some(y) = e.y.as_mut() {
-                *y += 30.0;
+                *y += off;
             }
             new_edges.push(e);
         }
@@ -401,12 +421,12 @@ impl State {
         // shift clipboard so repeated pastes cascade
         if let Some((cn, ce)) = self.clipboard.as_mut() {
             for n in cn.iter_mut() {
-                n.x += 30.0;
-                n.y += 30.0;
+                n.x += off;
+                n.y += off;
             }
             for e in ce.iter_mut() {
                 if let Some(y) = e.y.as_mut() {
-                    *y += 30.0;
+                    *y += off;
                 }
             }
         }
@@ -437,7 +457,9 @@ pub struct App {
     gapp: adw::Application,
     window: adw::ApplicationWindow,
     tab_view: adw::TabView,
-    canvases: RefCell<HashMap<u64, gtk::DrawingArea>>,
+    canvases: RefCell<HashMap<u64, canvas::Canvas>>,
+    engines: RefCell<HashMap<u64, Engine>>,
+    prefetch_queued: Cell<bool>,
     stack: gtk::Stack,
     overlay: gtk::Overlay,
     diagram_list: gtk::ListBox,
@@ -471,6 +493,7 @@ pub struct App {
     find: gtk::SearchEntry,
     ctx_menu: gtk::PopoverMenu,
     focus_target: RefCell<Option<gtk::Widget>>,
+    recent_menu: gio::Menu,
     suppress: Cell<bool>,
 }
 type A = Rc<App>;
@@ -613,6 +636,8 @@ pub fn build(gapp: &adw::Application, open_file: Option<PathBuf>) {
     let s1 = gio::Menu::new();
     s1.append(Some("New Project"), Some("win.new-project"));
     s1.append(Some("Open…"), Some("win.open"));
+    let recent_menu = gio::Menu::new();
+    s1.append_submenu(Some("Open Recent"), &recent_menu);
     s1.append(Some("Save"), Some("win.save"));
     s1.append(Some("Save As…"), Some("win.save-as"));
     main_menu.append_section(None, &s1);
@@ -692,6 +717,7 @@ pub fn build(gapp: &adw::Application, open_file: Option<PathBuf>) {
     export_menu.append(Some("SVG image"), Some("win.export-svg"));
     export_menu.append(Some("SVG image (light)"), Some("win.export-svg-light"));
     export_menu.append(Some("PlantUML file (.puml)"), Some("win.export-puml"));
+    export_menu.append(Some("Copy as image (Ctrl+Shift+C)"), Some("win.copy-image"));
     let export_btn = gtk::MenuButton::builder()
         .child(&adw::ButtonContent::builder().icon_name("image-x-generic-symbolic").label("Export").build())
         .menu_model(&export_menu)
@@ -725,6 +751,8 @@ pub fn build(gapp: &adw::Application, open_file: Option<PathBuf>) {
     let ctx = gio::Menu::new();
     let c1 = gio::Menu::new();
     c1.append(Some("Duplicate"), Some("win.duplicate"));
+    c1.append(Some("Copy as Image"), Some("win.copy-image"));
+    c1.append(Some("Zoom to Selection"), Some("win.zoom-selection"));
     c1.append(Some("Bring to Front"), Some("win.raise"));
     c1.append(Some("Send to Back"), Some("win.lower"));
     ctx.append_section(None, &c1);
@@ -860,6 +888,8 @@ pub fn build(gapp: &adw::Application, open_file: Option<PathBuf>) {
         autosave_pending: false,
         dark: sm.is_dark(),
         notice: None,
+        guides: vec![],
+        space_pan: false,
     };
 
     let app: A = Rc::new(App {
@@ -868,6 +898,8 @@ pub fn build(gapp: &adw::Application, open_file: Option<PathBuf>) {
         window: window.clone(),
         tab_view: tab_view.clone(),
         canvases: RefCell::new(HashMap::new()),
+        engines: RefCell::new(HashMap::new()),
+        prefetch_queued: Cell::new(false),
         stack,
         overlay,
         diagram_list,
@@ -901,6 +933,7 @@ pub fn build(gapp: &adw::Application, open_file: Option<PathBuf>) {
         find,
         ctx_menu,
         focus_target: RefCell::new(None),
+        recent_menu,
         suppress: Cell::new(false),
     });
 
@@ -908,6 +941,10 @@ pub fn build(gapp: &adw::Application, open_file: Option<PathBuf>) {
     connect_signals(&app, &snap_chk);
     apply_layout(&app);
     setup_props_drag(&app);
+    if let Some(f) = app.st.borrow().file.clone() {
+        crate::prefs::add_recent(&f);
+    }
+    refresh_recent(&app);
 
     {
         let a = app.clone();
@@ -940,7 +977,7 @@ fn toast(app: &A, msg: &str) {
     app.toast.add_toast(adw::Toast::builder().title(msg).timeout(2).build());
 }
 
-fn active_area(app: &A) -> Option<gtk::DrawingArea> {
+fn active_area(app: &A) -> Option<canvas::Canvas> {
     let id = app.st.borrow().active?;
     app.canvases.borrow().get(&id).cloned()
 }
@@ -1276,15 +1313,15 @@ fn diagram_for_page(app: &A, page: &adw::TabPage) -> Option<u64> {
 
 // ───────────────────────────── canvas ─────────────────────────────
 
-fn make_canvas(app: &A, did: u64) -> gtk::DrawingArea {
-    let area = gtk::DrawingArea::new();
+fn make_canvas(app: &A, did: u64) -> canvas::Canvas {
+    let area = canvas::Canvas::default();
     area.set_hexpand(true);
     area.set_vexpand(true);
     area.set_focusable(true);
     area.set_can_focus(true);
     {
         let a = app.clone();
-        area.set_draw_func(move |_, cr, w, h| draw_canvas(&a, did, cr, w as f64, h as f64));
+        area.set_draw(move |w, sn| snapshot_canvas(&a, did, w, sn));
     }
 
     // primary drag: select / move / connect / pan
@@ -1295,8 +1332,8 @@ fn make_canvas(app: &A, did: u64) -> gtk::DrawingArea {
         let ar = area.clone();
         drag.connect_drag_begin(move |g, x, y| {
             ar.grab_focus();
-            let shift = g.current_event_state().contains(gdk::ModifierType::SHIFT_MASK);
-            on_press(&a, x, y, shift);
+            let m = g.current_event_state();
+            on_press(&a, x, y, m.contains(gdk::ModifierType::SHIFT_MASK), m.contains(gdk::ModifierType::ALT_MASK));
         });
     }
     {
@@ -1445,6 +1482,33 @@ fn make_canvas(app: &A, did: u64) -> gtk::DrawingArea {
         let a = app.clone();
         key.connect_key_pressed(move |_, k, _, mods| on_key(&a, k, mods));
     }
+    {
+        let (a, ar) = (app.clone(), area.clone());
+        key.connect_key_released(move |_, k, _, _| {
+            if k == gdk::Key::space {
+                a.st.borrow_mut().space_pan = false;
+                ar.set_cursor(None::<&gdk::Cursor>);
+            }
+        });
+    }
+    // touchpad / touchscreen pinch to zoom
+    let pinch = gtk::GestureZoom::new();
+    let last = Rc::new(Cell::new(1.0f64));
+    {
+        let last = last.clone();
+        pinch.connect_begin(move |_, _| last.set(1.0));
+    }
+    {
+        let a = app.clone();
+        pinch.connect_scale_changed(move |g, scale| {
+            let f = scale / last.get();
+            last.set(scale);
+            if let Some((cx, cy)) = g.bounding_box_center() {
+                zoom_at(&a, cx, cy, f);
+            }
+        });
+    }
+    area.add_controller(pinch);
     area.add_controller(key);
 
     // drop from palette
@@ -1489,6 +1553,21 @@ fn zoom_center(app: &A, factor: f64) {
 }
 
 fn fit_view(app: &A) {
+    fit_to(app, false);
+}
+
+/// Centre the view on a world point.
+fn center_view(app: &A, p: Pt) {
+    let Some(area) = active_area(app) else { return };
+    let (w, h) = (area.width() as f64, area.height() as f64);
+    let mut st = app.st.borrow_mut();
+    if let Some(d) = st.dm() {
+        d.view.x = w / 2.0 - p.x * d.view.zoom;
+        d.view.y = h / 2.0 - p.y * d.view.zoom;
+    }
+}
+
+fn fit_to(app: &A, selection: bool) {
     let Some(area) = active_area(app) else { return };
     let (w, h) = (area.width() as f64, area.height() as f64);
     if w < 10.0 || h < 10.0 {
@@ -1496,9 +1575,20 @@ fn fit_view(app: &A) {
     }
     {
         let mut st = app.st.borrow_mut();
+        let sel: Vec<u64> = if selection { st.sel_nodes.clone() } else { vec![] };
         let Some(d) = st.dm() else { return };
         render::prepare(d);
-        let Some((bx, by, bw, bh)) = render::bounds(d) else {
+        let b = if sel.is_empty() {
+            render::bounds(d)
+        } else {
+            let ns: Vec<&Node> = d.nodes.iter().filter(|n| sel.contains(&n.id)).collect();
+            let x0 = ns.iter().map(|n| n.x).fold(f64::MAX, f64::min);
+            let y0 = ns.iter().map(|n| n.y).fold(f64::MAX, f64::min);
+            let x1 = ns.iter().map(|n| n.x + n.w).fold(f64::MIN, f64::max);
+            let y1 = ns.iter().map(|n| n.y + n.h).fold(f64::MIN, f64::max);
+            (!ns.is_empty()).then(|| (x0, y0, x1 - x0, y1 - y0))
+        };
+        let Some((bx, by, bw, bh)) = b else {
             d.view = View::default();
             return;
         };
@@ -1510,148 +1600,18 @@ fn fit_view(app: &A) {
     redraw(app);
 }
 
-fn draw_canvas(app: &A, did: u64, cr: &gtk::cairo::Context, w: f64, h: f64) {
-    let mut st = app.st.borrow_mut();
-    let st = &mut *st;
-    let theme = if st.dark { Theme::dark() } else { Theme::light() };
-    set(cr, theme.bg);
-    cr.paint().ok();
-    let is_active = st.active == Some(did);
-    {
-        let Some(d) = st.project.diagram_mut(did) else { return };
-        render::prepare(d);
-    }
-    let Some(d) = st.project.diagram(did) else { return };
-    let v = &d.view;
-    // dotted grid
-    let g = 20.0 * v.zoom;
-    if g >= 7.0 {
-        let ox = v.x.rem_euclid(g);
-        let oy = v.y.rem_euclid(g);
-        set(cr, theme.grid);
-        let r = (1.1 * v.zoom.sqrt()).max(0.8);
-        let mut x = ox;
-        while x < w {
-            let mut y = oy;
-            while y < h {
-                cr.rectangle(x - r / 2.0, y - r / 2.0, r, r);
-                y += g;
-            }
-            x += g;
-        }
-        cr.fill().ok();
-    }
-    if d.nodes.is_empty() {
-        let p = Paint { t: theme, icon: false, sel_edge: None };
-        text(cr, &p, "Empty diagram", w / 2.0, h / 2.0 - 14.0, render::TITLE, theme.muted, Al::C);
-        text(
-            cr,
-            &p,
-            "Drag elements from the sidebar, or double-click the canvas to add one",
-            w / 2.0,
-            h / 2.0 + 10.0,
-            render::BODY,
-            theme.muted,
-            Al::C,
-        );
-    }
-    cr.save().ok();
-    cr.translate(v.x, v.y);
-    cr.scale(v.zoom, v.zoom);
-    let paint = Paint { t: theme, icon: false, sel_edge: if is_active { st.sel_edge } else { None } };
-    draw_diagram(cr, &paint, d);
-
-    if is_active {
-        let z = v.zoom;
-        let selc = theme.sel;
-        for id in &st.sel_nodes {
-            if let Some(n) = d.node(*id) {
-                cr.set_dash(&[5.0 / z, 3.0 / z], 0.0);
-                cr.rectangle(n.x - 4.0, n.y - 4.0, n.w + 8.0, n.h + 8.0);
-                set(cr, selc);
-                cr.set_line_width(1.5 / z);
-                cr.stroke().ok();
-                cr.set_dash(&[], 0.0);
-            }
-        }
-        if st.sel_nodes.len() == 1 {
-            if let Some(n) = d.node(st.sel_nodes[0]) {
-                if n.kind.resize() != Resize::None {
-                    let s = 9.0 / z;
-                    cr.rectangle(n.x + n.w - s / 2.0, n.y + n.h - s / 2.0, s, s);
-                    set(cr, selc);
-                    cr.fill().ok();
-                }
-                if has_connect_handle(n, d.dtype) && !matches!(st.drag, Drag::Move { changed: true, .. }) {
-                    let hp = connect_handle_pos(n);
-                    let r = 8.0 / z;
-                    cr.new_sub_path();
-                    cr.arc(hp.x, hp.y, r, 0.0, std::f64::consts::TAU);
-                    set(cr, selc);
-                    cr.fill().ok();
-                    set(cr, C(1.0, 1.0, 1.0, 1.0));
-                    cr.set_line_width(1.6 / z);
-                    cr.move_to(hp.x - r * 0.5, hp.y);
-                    cr.line_to(hp.x + r * 0.5, hp.y);
-                    cr.move_to(hp.x, hp.y - r * 0.5);
-                    cr.line_to(hp.x, hp.y + r * 0.5);
-                    cr.stroke().ok();
-                }
-            }
-        }
-        // connect preview
-        let mut preview: Option<(u64, f64)> = None;
-        if let Drag::Connect { from, y } = st.drag {
-            preview = Some((from, y));
-        } else if st.connect_mode {
-            preview = st.connect_src;
-        }
-        if let Some((from, y)) = preview {
-            if let Some(n) = d.node(from) {
-                let start = if d.dtype == DT::Sequence && n.kind.is_lifeline() { pt(n.cx(), y) } else { pt(n.cx(), n.cy()) };
-                let p = st.pointer;
-                if let Some(t) = st.node_at(p, from) {
-                    if let Some(tn) = d.node(t) {
-                        rrect(cr, tn.x - 5.0, tn.y - 5.0, tn.w + 10.0, tn.h + 10.0, 6.0);
-                        set(cr, selc.a(0.15));
-                        cr.fill_preserve().ok();
-                        set(cr, selc);
-                        cr.set_line_width(2.0 / z);
-                        cr.stroke().ok();
-                    }
-                }
-                rrect(cr, n.x - 5.0, n.y - 5.0, n.w + 10.0, n.h + 10.0, 6.0);
-                set(cr, selc);
-                cr.set_line_width(2.0 / z);
-                cr.stroke().ok();
-                cr.set_dash(&[6.0 / z, 4.0 / z], 0.0);
-                cr.move_to(start.x, start.y);
-                if d.dtype == DT::Sequence && n.kind.is_lifeline() {
-                    cr.line_to(p.x, y);
-                } else {
-                    cr.line_to(p.x, p.y);
-                }
-                cr.set_line_width(2.0 / z);
-                cr.stroke().ok();
-                cr.set_dash(&[], 0.0);
-            }
-        }
-        if let Drag::Marquee = st.drag {
-            let (a, b) = (st.drag_start, st.pointer);
-            cr.rectangle(a.x.min(b.x), a.y.min(b.y), (a.x - b.x).abs(), (a.y - b.y).abs());
-            set(cr, selc.a(0.12));
-            cr.fill_preserve().ok();
-            set(cr, selc);
-            cr.set_line_width(1.0 / z);
-            cr.stroke().ok();
-        }
-    }
-    cr.restore().ok();
-}
-
-fn on_press(app: &A, x: f64, y: f64, shift: bool) {
+fn on_press(app: &A, x: f64, y: f64, shift: bool, alt: bool) {
     let mut sel_changed = false;
     let mut structure = false;
+    // minimap: jump there and keep following the pointer while dragging
+    let active = app.st.borrow().active;
+    let mini = active.and_then(|did| app.engines.borrow().get(&did).and_then(|e| e.mini_world(x, y, false)));
+    if let Some(wp) = mini {
+        center_view(app, wp);
+        app.st.borrow_mut().drag = Drag::Mini { sx: x, sy: y };
+        redraw(app);
+        return;
+    }
     {
         let mut st = app.st.borrow_mut();
         let st = &mut *st;
@@ -1661,8 +1621,9 @@ fn on_press(app: &A, x: f64, y: f64, shift: bool) {
         let p = st.to_world(x, y);
         st.drag_start = p;
         st.pointer = p;
-        let hit = st.hit(p);
+        let hit = if st.space_pan { Hit::None } else { st.hit(p) };
         st.drag = Drag::None;
+        st.guides.clear();
         match hit {
             Hit::Resize(id) => {
                 let n = st.d().unwrap().node(id).unwrap();
@@ -1710,11 +1671,25 @@ fn on_press(app: &A, x: f64, y: f64, shift: bool) {
                         st.select_only(id);
                         sel_changed = true;
                     }
+                    if alt {
+                        // Alt+drag: drag a copy, leaving the original in place
+                        let saved = st.clipboard.take();
+                        st.copy();
+                        st.paste_off(0.0);
+                        st.clipboard = saved;
+                        sel_changed = true;
+                        structure = true;
+                    }
                     st.start_move();
                 }
             }
             Hit::None => {
-                st.drag = if shift { Drag::Marquee } else { Drag::Pan { vx: view.0, vy: view.1, moved: false } };
+                st.drag = if shift && !st.space_pan {
+                    Drag::Marquee
+                } else {
+                    // a space-drag never clears the selection
+                    Drag::Pan { vx: view.0, vy: view.1, moved: st.space_pan }
+                };
             }
         }
     }
@@ -1729,6 +1704,18 @@ fn on_press(app: &A, x: f64, y: f64, shift: bool) {
 }
 
 fn on_drag(app: &A, ox: f64, oy: f64) {
+    // minimap navigation (handled before taking the state borrow: center_view needs it)
+    let mini = match (&app.st.borrow().drag, app.st.borrow().active) {
+        (Drag::Mini { sx, sy }, Some(did)) => Some((*sx, *sy, did)),
+        _ => None,
+    };
+    if let Some((sx, sy, did)) = mini {
+        let wp = app.engines.borrow().get(&did).and_then(|e| e.mini_world(sx + ox, sy + oy, true));
+        if let Some(wp) = wp {
+            center_view(app, wp);
+        }
+        return redraw(app);
+    }
     {
         let mut st = app.st.borrow_mut();
         let st = &mut *st;
@@ -1736,6 +1723,7 @@ fn on_drag(app: &A, ox: f64, oy: f64) {
         let p = pt(st.drag_start.x + ox / z, st.drag_start.y + oy / z);
         let (dx, dy) = (p.x - st.drag_start.x, p.y - st.drag_start.y);
         match st.drag.clone() {
+            Drag::Mini { .. } => {}
             Drag::Pan { vx, vy, .. } => {
                 if let Some(d) = st.dm() {
                     d.view.x = vx + ox;
@@ -1760,8 +1748,21 @@ fn on_drag(app: &A, ox: f64, oy: f64) {
                     }
                 }
                 let Some(&(_, fx, fy)) = items.first() else { return };
-                let ndx = st.snapv(fx + dx) - fx;
-                let ndy = st.snapv(fy + dy) - fy;
+                let mut ndx = st.snapv(fx + dx) - fx;
+                let mut ndy = st.snapv(fy + dy) - fy;
+                st.guides.clear();
+                if st.snap {
+                    if let Some(d) = st.d() {
+                        let (gx, gy, guides) = align_guides(d, &items, dx, dy, 6.0 / z);
+                        if let Some(gx) = gx {
+                            ndx = gx;
+                        }
+                        if let Some(gy) = gy {
+                            ndy = gy;
+                        }
+                        st.guides = guides;
+                    }
+                }
                 if let Some(d) = st.dm() {
                     for (id, x0, y0) in items {
                         if let Some(n) = d.node_mut(id) {
@@ -1815,6 +1816,7 @@ fn on_release(app: &A) {
         let mut st = app.st.borrow_mut();
         let st = &mut *st;
         let drag = std::mem::replace(&mut st.drag, Drag::None);
+        st.guides.clear();
         let z = st.zoom();
         match drag {
             Drag::Pan { moved: false, .. } => {
@@ -1972,7 +1974,24 @@ fn on_key(app: &A, k: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
                 handled = false;
             }
         }
-        _ if ctrl && lk == gdk::Key::c => app.st.borrow_mut().copy(),
+        _ if ctrl && !shift && lk == gdk::Key::c => app.st.borrow_mut().copy(),
+        gdk::Key::space if !ctrl => {
+            let first = !std::mem::replace(&mut app.st.borrow_mut().space_pan, true);
+            if first {
+                if let Some(a) = active_area(app) {
+                    a.set_cursor_from_name(Some("grab"));
+                }
+            }
+        }
+        gdk::Key::F2 => {
+            let w = app.focus_target.borrow().clone();
+            match w {
+                Some(w) => {
+                    w.grab_focus();
+                }
+                None => handled = false,
+            }
+        }
         _ if ctrl && lk == gdk::Key::x => {
             app.st.borrow_mut().copy();
             if app.st.borrow_mut().delete_selection() {
@@ -2537,6 +2556,7 @@ fn connect_signals(app: &A, snap_chk: &gtk::CheckButton) {
         app.tab_view.connect_close_page(move |tv, page| {
             if let Some(did) = diagram_for_page(&a, page) {
                 a.canvases.borrow_mut().remove(&did);
+                a.engines.borrow_mut().remove(&did);
             }
             tv.close_page_finish(page, true);
             if tv.n_pages() == 0 {
@@ -2761,6 +2781,13 @@ fn setup_actions(app: &A) {
         }
     });
     action(app, "layout", &["<Ctrl>comma"], layout_dialog);
+    action(app, "zoom-selection", &["<Ctrl>2"], |a| fit_to(a, true));
+    action(app, "copy-image", &["<Ctrl><Shift>c"], copy_image);
+    action(app, "clear-recent", &[], |a| {
+        crate::prefs::clear_recent();
+        refresh_recent(a);
+    });
+    action_s(app, "open-recent", |a, s| open_path(a, PathBuf::from(s)));
     action(app, "toggle-theme", &[], |_| {
         let sm = adw::StyleManager::default();
         sm.set_color_scheme(if sm.is_dark() { adw::ColorScheme::ForceLight } else { adw::ColorScheme::ForceDark });
@@ -3108,7 +3135,10 @@ fn shortcuts_dialog(app: &A) {
             "Canvas",
             &[
                 ("Drag empty space / middle mouse", "Pan"),
-                ("Ctrl + scroll", "Zoom"),
+                ("Space + drag", "Pan (also over elements)"),
+                ("Ctrl + scroll / pinch", "Zoom"),
+                ("Alt + drag element", "Drag a copy"),
+                ("Click / drag the minimap", "Jump there"),
                 ("Shift + drag", "Box select"),
                 ("Shift + click", "Add to selection"),
                 ("Double-click canvas", "Add element"),
@@ -3129,7 +3159,9 @@ fn shortcuts_dialog(app: &A) {
                 ("Ctrl+A", "Select all"),
                 ("Ctrl+L", "Auto layout"),
                 ("Ctrl+K", "Check UML rules"),
-                ("Ctrl+0 / Ctrl+1", "Fit / 100%"),
+                ("Ctrl+0 / Ctrl+1 / Ctrl+2", "Fit / 100% / zoom to selection"),
+                ("Ctrl+Shift+C", "Copy selection or diagram as image"),
+                ("F2", "Rename / edit the selected element"),
             ],
         ),
         (
@@ -3181,6 +3213,10 @@ fn write_project(app: &A, path: PathBuf) {
                 st.file = Some(path);
                 st.dirty = false;
             }
+            if let Some(f) = app.st.borrow().file.clone() {
+                crate::prefs::add_recent(&f);
+            }
+            refresh_recent(app);
             autosave(app);
             refresh_headers(app);
             toast(app, "Project saved");
@@ -3215,13 +3251,7 @@ fn open_project(app: &A) {
     dlg.open(Some(&app.window), gio::Cancellable::NONE, move |res| {
         if let Ok(f) = res {
             if let Some(p) = f.path() {
-                match read_project(&p) {
-                    Ok(pr) => {
-                        load_project(&a, pr, Some(p));
-                        toast(&a, "Project opened");
-                    }
-                    Err(e) => toast(&a, &format!("Could not open file: {}", e)),
-                }
+                open_path(&a, p);
             }
         }
     });
@@ -3357,6 +3387,9 @@ pub fn examples_project() -> Project {
 /// Place every movable part of the window according to the saved layout.
 fn apply_layout(app: &A) {
     let l = app.layout.borrow().clone();
+    if let Some(a) = active_area(app) {
+        a.queue_draw();
+    }
 
     app.split.set_sidebar_position(if l.sidebar_right { gtk::PackType::End } else { gtk::PackType::Start });
     // window buttons belong to whichever header bar sits at that edge of the window
@@ -3596,6 +3629,9 @@ fn layout_dialog(app: &A) {
     show.add(&switch("Element palette", "In the sidebar, below the diagram list", l.show_palette, Box::new(|l, v| l.show_palette = v)));
     show.add(&switch("Tab bar", "Open diagrams as tabs", l.show_tabs, Box::new(|l, v| l.show_tabs = v)));
     show.add(&switch("Status bar", "Counts, hints and the Snap to grid toggle", l.show_status, Box::new(|l, v| l.show_status = v)));
+    show.add(&switch("Grid", "Dotted background grid", l.show_grid, Box::new(|l, v| l.show_grid = v)));
+    show.add(&switch("Minimap", "Overview of the whole diagram; click or drag it to navigate", l.show_minimap, Box::new(|l, v| l.show_minimap = v)));
+    show.add(&switch("Performance overlay", "Frames per second and render time", l.show_fps, Box::new(|l, v| l.show_fps = v)));
     page.add(&show);
 
     let reset = adw::PreferencesGroup::new();
@@ -3613,4 +3649,726 @@ fn layout_dialog(app: &A) {
 
     dlg.add(&page);
     dlg.present(Some(&app.window));
+}
+
+// ───────────────────────────── canvas rendering (hybrid CPU / GPU) ─────────────────────────────
+
+/// Per-diagram render cache.
+#[derive(Default)]
+struct Engine {
+    /// Content fingerprint after the last `render::prepare`.
+    prep_fp: u64,
+    tiles: canvas::Tiles,
+    /// Last complete tile set at a previous zoom, shown scaled by the GPU while the
+    /// tiles for a new zoom level are rendered progressively.
+    stale: Option<(f64, Vec<((i64, i64), gdk::Texture)>)>,
+    /// Tiles around the viewport still to pre-render when idle.
+    pending: Vec<(i64, i64)>,
+    params: Option<TileParams>,
+    mini: Option<Minimap>,
+    stats: canvas::Stats,
+}
+
+/// What the cached tiles were rendered with (used by the idle pre-renderer).
+#[derive(Clone)]
+struct TileParams {
+    content: u64,
+    zoom: f64,
+    scale: f64,
+    dark: bool,
+    ex_nodes: HashSet<u64>,
+    ex_edges: HashSet<u64>,
+}
+
+struct Minimap {
+    key: (u64, bool, u64),
+    tex: Option<gdk::Texture>,
+    /// World bounds shown in the minimap and world→minimap scale.
+    world: [f64; 4],
+    k: f64,
+    /// Where it was last drawn on screen [x, y, w, h].
+    rect: [f64; 4],
+}
+
+const MINI_W: f64 = 200.0;
+const MINI_H: f64 = 140.0;
+
+fn rgba(c: C) -> gdk::RGBA {
+    gdk::RGBA::new(c.0 as f32, c.1 as f32, c.2 as f32, c.3 as f32)
+}
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> gtk::graphene::Rect {
+    gtk::graphene::Rect::new(x as f32, y as f32, w as f32, h as f32)
+}
+
+fn content_fp(d: &Diagram) -> u64 {
+    canvas::fingerprint(&d.nodes, d.dtype as u64) ^ canvas::fingerprint(&d.edges, 0x5eed).rotate_left(17)
+}
+
+/// Items being dragged right now: drawn every frame in a live layer, left out of the tiles.
+fn live_items(st: &State, d: &Diagram) -> (HashSet<u64>, HashSet<u64>) {
+    let mut nodes = HashSet::new();
+    let mut edges = HashSet::new();
+    match &st.drag {
+        Drag::Move { items, changed: true } => nodes.extend(items.iter().map(|i| i.0)),
+        Drag::Resize { id, changed: true, .. } => {
+            nodes.insert(*id);
+        }
+        Drag::Msg { id, changed: true, .. } => {
+            edges.insert(*id);
+        }
+        _ => {}
+    }
+    if !nodes.is_empty() {
+        edges.extend(d.edges.iter().filter(|e| nodes.contains(&e.from) || nodes.contains(&e.to)).map(|e| e.id));
+    }
+    (nodes, edges)
+}
+
+/// Rasterise one tile on the CPU and upload it as a texture (None if the tile is empty).
+fn render_tile(d: &Diagram, theme: Theme, tp: &TileParams, ij: (i64, i64)) -> Option<gdk::Texture> {
+    let t = canvas::TILE as f64 / tp.scale; // logical px per tile
+    let (x0, y0) = (ij.0 as f64 * t, ij.1 as f64 * t); // zoomed-world px
+    let clip = [x0 / tp.zoom, y0 / tp.zoom, (x0 + t) / tp.zoom, (y0 + t) / tp.zoom];
+    // cheap emptiness test before allocating a surface
+    let map: HashMap<u64, &Node> = d.nodes.iter().map(|n| (n.id, n)).collect();
+    let any = d.nodes.iter().any(|n| !tp.ex_nodes.contains(&n.id) && render::intersects(&clip, &render::node_extent(n)))
+        || d.edges.iter().any(|e| {
+            !tp.ex_edges.contains(&e.id) && render::edge_extent(d, e, &map).map_or(false, |x| render::intersects(&clip, &x))
+        });
+    if !any {
+        return None;
+    }
+    let surf = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, canvas::TILE, canvas::TILE).ok()?;
+    let drawn = {
+        let cr = gtk::cairo::Context::new(&surf).ok()?;
+        cr.scale(tp.scale, tp.scale);
+        cr.translate(-x0, -y0);
+        cr.scale(tp.zoom, tp.zoom);
+        let p = Paint { t: theme, icon: false, sel_edge: None };
+        render::draw_diagram_where(&cr, &p, d, Some(clip), &|n| !tp.ex_nodes.contains(&n.id), &|e| !tp.ex_edges.contains(&e.id))
+    };
+    if drawn == 0 {
+        return None;
+    }
+    canvas::texture_from_surface(surf)
+}
+
+fn snapshot_canvas(app: &A, did: u64, wdg: &canvas::Canvas, sn: &gtk::Snapshot) {
+    let t0 = Instant::now();
+    let (w, h) = (wdg.width() as f64, wdg.height() as f64);
+    let scale = wdg.device_scale();
+    let layout = app.layout.borrow().clone();
+    let (Ok(mut stg), Ok(mut engines)) = (app.st.try_borrow_mut(), app.engines.try_borrow_mut()) else {
+        wdg.queue_draw();
+        return;
+    };
+    let st = &mut *stg;
+    let eng = engines.entry(did).or_default();
+    eng.tiles.begin_frame();
+
+    // Re-measure element sizes only when the content actually changed.
+    {
+        let Some(d) = st.project.diagram_mut(did) else { return };
+        let fp = content_fp(d);
+        if fp != eng.prep_fp {
+            render::prepare(d);
+            eng.prep_fp = content_fp(d);
+        }
+    }
+    let theme = if st.dark { Theme::dark() } else { Theme::light() };
+    let is_active = st.active == Some(did);
+    let Some(d) = st.project.diagram(did) else { return };
+    let v = d.view.clone();
+
+    // ── background + dotted grid: pure GPU nodes ──
+    sn.append_color(&rgba(theme.bg), &rect(0.0, 0.0, w, h));
+    let g = 20.0 * v.zoom;
+    if layout.show_grid && g >= 7.0 {
+        let (gx, gy) = (v.x.rem_euclid(g), v.y.rem_euclid(g));
+        let r = (1.1 * v.zoom.sqrt()).max(0.8);
+        // one dot centred in a g×g cell, repeated over the whole canvas
+        let cell = rect(gx - g * 1.5, gy - g * 1.5, g, g);
+        sn.push_repeat(&rect(0.0, 0.0, w, h), Some(&cell));
+        sn.append_color(&rgba(theme.grid), &rect(gx - g - r / 2.0, gy - g - r / 2.0, r, r));
+        sn.pop();
+    }
+
+    // ── diagram tiles: CPU-rasterised once, GPU-composited every frame ──
+    let (ex_nodes, ex_edges) = if is_active { live_items(st, d) } else { Default::default() };
+    let content = if ex_nodes.is_empty() && ex_edges.is_empty() {
+        eng.prep_fp
+    } else {
+        canvas::fingerprint(d.nodes.iter().filter(|n| !ex_nodes.contains(&n.id)), d.dtype as u64)
+            ^ canvas::fingerprint(d.edges.iter().filter(|e| !ex_edges.contains(&e.id)), 0x5eed).rotate_left(17)
+            ^ 0x9e37_79b9
+    };
+    let key = canvas::TileKey::new(content, v.zoom, scale, st.dark);
+    let prev = eng.params.clone();
+    let other_changed = prev.as_ref().map_or(true, |p| p.content != content || p.scale != scale || p.dark != st.dark);
+    let zoom_changed = prev.as_ref().map_or(false, |p| p.zoom != v.zoom);
+    if other_changed {
+        eng.stale = None;
+    } else if zoom_changed && eng.stale.is_none() {
+        // keep the last complete tile set to show (GPU-scaled) until the new zoom level is ready
+        let z0 = prev.as_ref().map_or(v.zoom, |p| p.zoom);
+        eng.stale = Some((z0, std::mem::take(&mut eng.tiles).into_textures()));
+    }
+    eng.tiles.set_key(key);
+    let tp = TileParams { content, zoom: v.zoom, scale, dark: st.dark, ex_nodes: ex_nodes.clone(), ex_edges: ex_edges.clone() };
+    eng.params = Some(tp.clone());
+
+    let t = canvas::TILE as f64 / scale;
+    // pan offset snapped to device pixels so tiles stay pixel-exact (no blur, no seams)
+    let (ox, oy) = ((v.x * scale).round() / scale, (v.y * scale).round() / scale);
+    let (i0, j0, i1, j1) = canvas::tile_range(-ox, -oy, w - ox, h - oy, t);
+    let deadline = eng.stale.as_ref().map(|_| t0 + Duration::from_millis(6));
+    let mut ready = vec![];
+    let mut complete = true;
+    for j in j0..=j1 {
+        for i in i0..=i1 {
+            let ij = (i, j);
+            if !eng.tiles.has(ij) && deadline.map_or(false, |dl| Instant::now() > dl) {
+                complete = false;
+                continue;
+            }
+            let mut rendered = false;
+            let tex = eng.tiles.get(ij, || {
+                rendered = true;
+                render_tile(d, theme, &tp, ij)
+            });
+            if rendered {
+                eng.stats.tiles_rendered += 1;
+            }
+            if let Some(tex) = tex {
+                ready.push((ij, tex));
+            }
+        }
+    }
+    sn.save();
+    sn.translate(&gtk::graphene::Point::new(ox as f32, oy as f32));
+    if complete {
+        eng.stale = None;
+        for ((i, j), tex) in &ready {
+            sn.append_texture(tex, &rect(*i as f64 * t, *j as f64 * t, t, t));
+        }
+    } else if let Some((z0, tiles)) = &eng.stale {
+        // GPU-scaled previous zoom level while the new one renders over the next frames
+        let f = v.zoom / z0;
+        for ((i, j), tex) in tiles {
+            sn.append_texture(tex, &rect(*i as f64 * t * f, *j as f64 * t * f, t * f, t * f));
+        }
+        wdg.queue_draw();
+    }
+    sn.restore();
+
+    // ── live layer: whatever is being dragged, drawn fresh each frame ──
+    if !ex_nodes.is_empty() || !ex_edges.is_empty() {
+        let map: HashMap<u64, &Node> = d.nodes.iter().map(|n| (n.id, n)).collect();
+        let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        let mut grow = |r: [f64; 4]| b = [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])];
+        d.nodes.iter().filter(|n| ex_nodes.contains(&n.id)).for_each(|n| grow(render::node_extent(n)));
+        d.edges.iter().filter(|e| ex_edges.contains(&e.id)).filter_map(|e| render::edge_extent(d, e, &map)).for_each(&mut grow);
+        if let Some(sr) = screen_rect(b, &v, ox, oy, w, h) {
+            let cr = sn.append_cairo(&rect(sr[0], sr[1], sr[2], sr[3]));
+            cr.translate(ox, oy);
+            cr.scale(v.zoom, v.zoom);
+            let p = Paint { t: theme, icon: false, sel_edge: None };
+            render::draw_diagram_where(&cr, &p, d, Some(b), &|n| ex_nodes.contains(&n.id), &|e| ex_edges.contains(&e.id));
+        }
+    }
+
+    // ── selection, handles, previews, guides ──
+    if is_active {
+        draw_overlay(st, d, theme, sn, ox, oy, w, h);
+    }
+    if d.nodes.is_empty() {
+        let cr = sn.append_cairo(&rect(0.0, h / 2.0 - 40.0, w, 80.0));
+        let p = Paint { t: theme, icon: false, sel_edge: None };
+        text(&cr, &p, "Empty diagram", w / 2.0, h / 2.0 - 14.0, render::TITLE, theme.muted, Al::C);
+        text(&cr, &p, "Drag elements from the sidebar, or double-click the canvas to add one", w / 2.0, h / 2.0 + 10.0, render::BODY, theme.muted, Al::C);
+    }
+
+    // ── minimap ──
+    eng.mini_draw(d, theme, &layout, st.dark, scale, &v, w, h, sn, matches!(st.drag, Drag::None | Drag::Mini { .. }));
+
+    // ── housekeeping: memory bound, idle pre-render of the ring around the viewport ──
+    let visible = ((i1 - i0 + 1) * (j1 - j0 + 1)) as usize;
+    eng.pending = (j0 - 1..=j1 + 1)
+        .flat_map(|j| (i0 - 1..=i1 + 1).map(move |i| (i, j)))
+        .filter(|ij| !eng.tiles.has(*ij))
+        .collect();
+    eng.tiles.evict(visible * 2 + 2 * ((i1 - i0 + 3) + (j1 - j0 + 3)) as usize + 8);
+    eng.stats.frame(t0.elapsed());
+    if layout.show_fps {
+        let s = format!(
+            "{} fps · {:.2} ms CPU/frame · {} tiles ({} cached, {} rendered)",
+            eng.stats.fps(),
+            eng.stats.cpu_ms(),
+            visible,
+            eng.tiles.textures(),
+            eng.stats.tiles_rendered
+        );
+        let cr = sn.append_cairo(&rect(8.0, 8.0, 560.0, 26.0));
+        let (tw, _) = render::measure(&s, render::SMALL);
+        rrect(&cr, 8.0, 8.0, tw + 16.0, 24.0, 6.0);
+        set(&cr, C(0.0, 0.0, 0.0, 0.55));
+        cr.fill().ok();
+        let p = Paint { t: theme, icon: false, sel_edge: None };
+        text(&cr, &p, &s, 16.0, 20.0, render::SMALL, C(1.0, 1.0, 1.0, 1.0), Al::L);
+        // keep measuring while the overlay is visible
+        wdg.queue_draw();
+    }
+    let need_prefetch = is_active && !eng.pending.is_empty();
+    drop(engines);
+    drop(stg);
+    if need_prefetch {
+        queue_prefetch(app, did);
+    }
+}
+
+/// World rect → on-screen rect clipped to the widget ([x, y, w, h]), None if off-screen.
+fn screen_rect(b: [f64; 4], v: &View, ox: f64, oy: f64, w: f64, h: f64) -> Option<[f64; 4]> {
+    if b[0] > b[2] {
+        return None;
+    }
+    let x0 = (b[0] * v.zoom + ox).max(0.0);
+    let y0 = (b[1] * v.zoom + oy).max(0.0);
+    let x1 = (b[2] * v.zoom + ox).min(w);
+    let y1 = (b[3] * v.zoom + oy).min(h);
+    (x1 > x0 && y1 > y0).then(|| [x0.floor(), y0.floor(), (x1 - x0.floor()).ceil(), (y1 - y0.floor()).ceil()])
+}
+
+/// Pre-render tiles around the viewport in idle time (a few ms per slice), so panning
+/// into new areas never has to wait for the CPU.
+fn queue_prefetch(app: &A, did: u64) {
+    if app.prefetch_queued.replace(true) {
+        return;
+    }
+    let a = app.clone();
+    glib::idle_add_local_full(glib::Priority::LOW, move || {
+        let (Ok(st), Ok(mut engines)) = (a.st.try_borrow(), a.engines.try_borrow_mut()) else {
+            return glib::ControlFlow::Continue;
+        };
+        let done = (|| {
+            let eng = engines.get_mut(&did)?;
+            let d = st.project.diagram(did)?;
+            let tp = eng.params.clone()?;
+            let theme = if tp.dark { Theme::dark() } else { Theme::light() };
+            let start = Instant::now();
+            while let Some(ij) = eng.pending.pop() {
+                if !eng.tiles.has(ij) {
+                    eng.tiles.prefetch(ij, || render_tile(d, theme, &tp, ij));
+                }
+                if start.elapsed() > Duration::from_millis(4) {
+                    return Some(eng.pending.is_empty());
+                }
+            }
+            Some(true)
+        })()
+        .unwrap_or(true);
+        if done {
+            a.prefetch_queued.set(false);
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
+}
+
+impl Engine {
+    #[allow(clippy::too_many_arguments)]
+    fn mini_draw(&mut self, d: &Diagram, theme: Theme, layout: &Layout, dark: bool, scale: f64, v: &View, w: f64, h: f64, sn: &gtk::Snapshot, idle: bool) {
+        if !layout.show_minimap || d.nodes.is_empty() || w < 500.0 || h < 300.0 {
+            self.mini = None;
+            return;
+        }
+        let key = (self.prep_fp, dark, scale.to_bits());
+        if self.mini.as_ref().map_or(true, |m| m.key != key) && (idle || self.mini.is_none()) {
+            // re-render (outline only, no text) when content settles
+            let Some((bx, by, bw, bh)) = render::bounds(d) else { return };
+            let pad = 40.0;
+            let world = [bx - pad, by - pad, bx + bw + pad, by + bh + pad];
+            let (ww, wh) = (world[2] - world[0], world[3] - world[1]);
+            let k = (MINI_W / ww).min(MINI_H / wh);
+            let (pw, ph) = (((ww * k * scale).ceil() as i32).max(1), ((wh * k * scale).ceil() as i32).max(1));
+            let tex = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, pw, ph).ok().and_then(|surf| {
+                {
+                    let cr = gtk::cairo::Context::new(&surf).ok()?;
+                    cr.scale(k * scale, k * scale);
+                    cr.translate(-world[0], -world[1]);
+                    render::draw_diagram(&cr, &Paint { t: theme, icon: true, sel_edge: None }, d);
+                }
+                canvas::texture_from_surface(surf)
+            });
+            self.mini = Some(Minimap { key, tex, world, k, rect: [0.0; 4] });
+        }
+        let Some(m) = self.mini.as_mut() else { return };
+        let (mw, mh) = ((m.world[2] - m.world[0]) * m.k, (m.world[3] - m.world[1]) * m.k);
+        let right = !matches!(layout.zoom, Corner::BottomRight | Corner::TopRight);
+        let x = if right { w - mw - 16.0 } else { 16.0 };
+        let y = h - mh - 16.0;
+        m.rect = [x, y, mw, mh];
+        let rr = gtk::gsk::RoundedRect::from_rect(rect(x - 6.0, y - 6.0, mw + 12.0, mh + 12.0), 10.0);
+        let card = if dark { C(0.17, 0.17, 0.19, 0.92) } else { C(1.0, 1.0, 1.0, 0.92) };
+        sn.push_rounded_clip(&rr);
+        sn.append_color(&rgba(card), &rect(x - 6.0, y - 6.0, mw + 12.0, mh + 12.0));
+        if let Some(tex) = &m.tex {
+            sn.append_texture(tex, &rect(x, y, mw, mh));
+        }
+        // visible area
+        let vx0 = ((-v.x / v.zoom - m.world[0]) * m.k).max(0.0);
+        let vy0 = ((-v.y / v.zoom - m.world[1]) * m.k).max(0.0);
+        let vx1 = (((w - v.x) / v.zoom - m.world[0]) * m.k).min(mw);
+        let vy1 = (((h - v.y) / v.zoom - m.world[1]) * m.k).min(mh);
+        if vx1 > vx0 && vy1 > vy0 {
+            let vr = rect(x + vx0, y + vy0, vx1 - vx0, vy1 - vy0);
+            sn.append_color(&rgba(theme.sel.a(0.12)), &vr);
+            let s = rgba(theme.sel);
+            sn.append_border(&gtk::gsk::RoundedRect::from_rect(vr, 2.0), &[1.5; 4], &[s, s, s, s]);
+        }
+        sn.pop();
+        let b = rgba(C(0.5, 0.5, 0.55, 0.35));
+        sn.append_border(&rr, &[1.0; 4], &[b, b, b, b]);
+    }
+
+    /// Minimap point (screen) → world point, if the point is on the minimap.
+    fn mini_world(&self, x: f64, y: f64, clamp: bool) -> Option<Pt> {
+        let m = self.mini.as_ref()?;
+        let [rx, ry, rw, rh] = m.rect;
+        let inside = x >= rx - 6.0 && x <= rx + rw + 6.0 && y >= ry - 6.0 && y <= ry + rh + 6.0;
+        if !inside && !clamp {
+            return None;
+        }
+        let (mx, my) = ((x - rx).clamp(0.0, rw), (y - ry).clamp(0.0, rh));
+        Some(pt(m.world[0] + mx / m.k, m.world[1] + my / m.k))
+    }
+}
+
+/// Selection outlines, resize/connect handles, connect preview, marquee and alignment guides.
+#[allow(clippy::too_many_arguments)]
+fn draw_overlay(st: &State, d: &Diagram, theme: Theme, sn: &gtk::Snapshot, ox: f64, oy: f64, w: f64, h: f64) {
+    let v = d.view.clone();
+    let z = v.zoom;
+    let selc = theme.sel;
+    let map: HashMap<u64, &Node> = d.nodes.iter().map(|n| (n.id, n)).collect();
+
+    // marquee: GPU fill + border
+    if let Drag::Marquee = st.drag {
+        let (a, b) = (st.drag_start, st.pointer);
+        let r = rect(a.x.min(b.x) * z + ox, a.y.min(b.y) * z + oy, (a.x - b.x).abs() * z, (a.y - b.y).abs() * z);
+        sn.append_color(&rgba(selc.a(0.12)), &r);
+        let s = rgba(selc);
+        sn.append_border(&gtk::gsk::RoundedRect::from_rect(r, 0.0), &[1.0; 4], &[s, s, s, s]);
+    }
+
+    // everything else: one small CPU layer covering just the overlay items
+    let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    let mut grow = |r: [f64; 4]| b = [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])];
+    let pad = 24.0 / z;
+    for id in &st.sel_nodes {
+        if let Some(n) = d.node(*id) {
+            grow([n.x - pad, n.y - pad, n.x + n.w + pad, n.y + n.h + pad]);
+        }
+    }
+    if let Some(e) = st.sel_edge.and_then(|id| d.edge(id)) {
+        if let Some(x) = render::edge_extent(d, e, &map) {
+            grow(x);
+        }
+    }
+    let preview: Option<(u64, f64)> = match st.drag {
+        Drag::Connect { from, y } => Some((from, y)),
+        _ if st.connect_mode => st.connect_src,
+        _ => None,
+    };
+    if let Some((from, y)) = preview {
+        if let Some(n) = d.node(from) {
+            grow([n.x - pad, n.y - pad, n.x + n.w + pad, n.y + n.h + pad]);
+            let p = st.pointer;
+            grow([p.x.min(n.cx()) - pad, p.y.min(y).min(n.cy()) - pad, p.x.max(n.cx()) + pad, p.y.max(y).max(n.cy()) + pad]);
+            if let Some(tn) = st.node_at(p, from).and_then(|t| d.node(t)) {
+                grow([tn.x - pad, tn.y - pad, tn.x + tn.w + pad, tn.y + tn.h + pad]);
+            }
+        }
+    }
+    for g in &st.guides {
+        if g.vertical {
+            grow([g.pos - pad, g.a - pad, g.pos + pad, g.b + pad]);
+        } else {
+            grow([g.a - pad, g.pos - pad, g.b + pad, g.pos + pad]);
+        }
+    }
+    let Some(sr) = screen_rect(b, &v, ox, oy, w, h) else { return };
+    let cr = sn.append_cairo(&rect(sr[0], sr[1], sr[2], sr[3]));
+    cr.translate(ox, oy);
+    cr.scale(z, z);
+
+    // selected relationship drawn again on top, highlighted
+    if let Some(e) = st.sel_edge.and_then(|id| d.edge(id)) {
+        render::draw_edge(&cr, &Paint { t: theme, icon: false, sel_edge: Some(e.id) }, d, e, &map);
+    }
+    for id in &st.sel_nodes {
+        if let Some(n) = d.node(*id) {
+            cr.set_dash(&[5.0 / z, 3.0 / z], 0.0);
+            cr.rectangle(n.x - 4.0, n.y - 4.0, n.w + 8.0, n.h + 8.0);
+            set(&cr, selc);
+            cr.set_line_width(1.5 / z);
+            cr.stroke().ok();
+            cr.set_dash(&[], 0.0);
+        }
+    }
+    if st.sel_nodes.len() == 1 {
+        if let Some(n) = d.node(st.sel_nodes[0]) {
+            if n.kind.resize() != Resize::None {
+                let s = 9.0 / z;
+                cr.rectangle(n.x + n.w - s / 2.0, n.y + n.h - s / 2.0, s, s);
+                set(&cr, selc);
+                cr.fill().ok();
+            }
+            if has_connect_handle(n, d.dtype) && !matches!(st.drag, Drag::Move { changed: true, .. }) {
+                let hp = connect_handle_pos(n);
+                let r = 8.0 / z;
+                cr.new_sub_path();
+                cr.arc(hp.x, hp.y, r, 0.0, std::f64::consts::TAU);
+                set(&cr, selc);
+                cr.fill().ok();
+                set(&cr, C(1.0, 1.0, 1.0, 1.0));
+                cr.set_line_width(1.6 / z);
+                cr.move_to(hp.x - r * 0.5, hp.y);
+                cr.line_to(hp.x + r * 0.5, hp.y);
+                cr.move_to(hp.x, hp.y - r * 0.5);
+                cr.line_to(hp.x, hp.y + r * 0.5);
+                cr.stroke().ok();
+            }
+        }
+    }
+    if let Some((from, y)) = preview {
+        if let Some(n) = d.node(from) {
+            let start = if d.dtype == DT::Sequence && n.kind.is_lifeline() { pt(n.cx(), y) } else { pt(n.cx(), n.cy()) };
+            let p = st.pointer;
+            if let Some(tn) = st.node_at(p, from).and_then(|t| d.node(t)) {
+                rrect(&cr, tn.x - 5.0, tn.y - 5.0, tn.w + 10.0, tn.h + 10.0, 6.0);
+                set(&cr, selc.a(0.15));
+                cr.fill_preserve().ok();
+                set(&cr, selc);
+                cr.set_line_width(2.0 / z);
+                cr.stroke().ok();
+            }
+            rrect(&cr, n.x - 5.0, n.y - 5.0, n.w + 10.0, n.h + 10.0, 6.0);
+            set(&cr, selc);
+            cr.set_line_width(2.0 / z);
+            cr.stroke().ok();
+            cr.set_dash(&[6.0 / z, 4.0 / z], 0.0);
+            cr.move_to(start.x, start.y);
+            if d.dtype == DT::Sequence && n.kind.is_lifeline() {
+                cr.line_to(p.x, y);
+            } else {
+                cr.line_to(p.x, p.y);
+            }
+            cr.set_line_width(2.0 / z);
+            cr.stroke().ok();
+            cr.set_dash(&[], 0.0);
+        }
+    }
+    // alignment guides (magenta, like most design tools)
+    let gc = C(0.93, 0.25, 0.62, 0.95);
+    for g in &st.guides {
+        set(&cr, gc);
+        cr.set_line_width(1.0 / z);
+        if g.vertical {
+            cr.move_to(g.pos, g.a);
+            cr.line_to(g.pos, g.b);
+        } else {
+            cr.move_to(g.a, g.pos);
+            cr.line_to(g.b, g.pos);
+        }
+        cr.stroke().ok();
+    }
+}
+
+/// `relatangle --bench <project> [index]`: compare the old full-redraw cost per frame with the
+/// tiled renderer (CPU side only; compositing is done by the GPU).
+pub fn bench(path: &std::path::Path, idx: usize) -> Result<(), String> {
+    let mut p = read_project(path)?;
+    let d = p.diagrams.get_mut(idx).ok_or("no such diagram")?;
+    render::prepare(d);
+    let theme = Theme::dark();
+    let (w, h, frames) = (1400, 900, 30);
+    let time = |f: &mut dyn FnMut()| {
+        let t = Instant::now();
+        for _ in 0..frames {
+            f();
+        }
+        t.elapsed().as_secs_f64() * 1000.0 / frames as f64
+    };
+    // old: every frame repaints the whole viewport, every element
+    let full = time(&mut || {
+        let s = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, w, h).unwrap();
+        let cr = gtk::cairo::Context::new(&s).unwrap();
+        render::draw_diagram(&cr, &Paint { t: theme, icon: false, sel_edge: None }, d);
+    });
+    // new: a tile is rendered once (only what intersects it), then reused while panning
+    let tp = TileParams { content: 0, zoom: 1.0, scale: 1.0, dark: true, ex_nodes: HashSet::new(), ex_edges: HashSet::new() };
+    let tiles: Vec<(i64, i64)> = (0..2).flat_map(|j| (0..3).map(move |i| (i, j))).collect();
+    let per_tile = time(&mut || {
+        for ij in &tiles {
+            let _ = render_tile(d, theme, &tp, *ij);
+        }
+    }) / tiles.len() as f64;
+    let fp = time(&mut || {
+        let _ = content_fp(d);
+    });
+    println!("{} elements, {} relationships, viewport {}x{}", d.nodes.len(), d.edges.len(), w, h);
+    println!("old renderer, every frame (full CPU redraw):  {:7.2} ms  -> max {:.0} fps", full, 1000.0 / full);
+    println!("new renderer, panning frame (change check):   {:7.2} ms  (tiles reused, GPU composites)", fp);
+    println!("new renderer, one new {}px tile:              {:7.2} ms  (only when new area scrolls in)", canvas::TILE, per_tile);
+    Ok(())
+}
+
+/// Snap a moving selection to the edges / centres of the other elements.
+/// Returns the adjusted world offsets (if snapped) and the guide lines to draw.
+fn align_guides(d: &Diagram, items: &[(u64, f64, f64)], dx: f64, dy: f64, thr: f64) -> (Option<f64>, Option<f64>, Vec<Guide>) {
+    let moving: HashSet<u64> = items.iter().map(|i| i.0).collect();
+    // bounding box of the selection at the raw (unsnapped) position
+    let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    for (id, x0, y0) in items {
+        if let Some(n) = d.node(*id) {
+            b = [b[0].min(x0 + dx), b[1].min(y0 + dy), b[2].max(x0 + dx + n.w), b[3].max(y0 + dy + n.h)];
+        }
+    }
+    if b[0] > b[2] {
+        return (None, None, vec![]);
+    }
+    let xs = [b[0], (b[0] + b[2]) / 2.0, b[2]];
+    let ys = [b[1], (b[1] + b[3]) / 2.0, b[3]];
+    let others: Vec<&Node> = d.nodes.iter().filter(|n| !moving.contains(&n.id) && !n.kind.container() && n.w > 0.0).collect();
+    // best correction per axis
+    let mut best_x: Option<(f64, f64)> = None; // (correction, target value)
+    let mut best_y: Option<(f64, f64)> = None;
+    for n in &others {
+        for t in [n.x, n.cx(), n.x + n.w] {
+            for v in xs {
+                let c = t - v;
+                if c.abs() <= thr && best_x.map_or(true, |(bc, _)| c.abs() < bc.abs()) {
+                    best_x = Some((c, t));
+                }
+            }
+        }
+        for t in [n.y, n.cy(), n.y + n.h] {
+            for v in ys {
+                let c = t - v;
+                if c.abs() <= thr && best_y.map_or(true, |(bc, _)| c.abs() < bc.abs()) {
+                    best_y = Some((c, t));
+                }
+            }
+        }
+    }
+    let mut guides = vec![];
+    let (cx, cy) = (best_x.map_or(0.0, |b| b.0), best_y.map_or(0.0, |b| b.0));
+    let sb = [b[0] + cx, b[1] + cy, b[2] + cx, b[3] + cy];
+    if let Some((_, t)) = best_x {
+        // span every element touching this line
+        let (mut a, mut z) = (sb[1], sb[3]);
+        for n in others.iter().filter(|n| [n.x, n.cx(), n.x + n.w].iter().any(|v| (v - t).abs() < 0.5)) {
+            a = a.min(n.y);
+            z = z.max(n.y + n.h);
+        }
+        guides.push(Guide { vertical: true, pos: t, a: a - 8.0, b: z + 8.0 });
+    }
+    if let Some((_, t)) = best_y {
+        let (mut a, mut z) = (sb[0], sb[2]);
+        for n in others.iter().filter(|n| [n.y, n.cy(), n.y + n.h].iter().any(|v| (v - t).abs() < 0.5)) {
+            a = a.min(n.x);
+            z = z.max(n.x + n.w);
+        }
+        guides.push(Guide { vertical: false, pos: t, a: a - 8.0, b: z + 8.0 });
+    }
+    (best_x.map(|(c, _)| dx + c), best_y.map(|(c, _)| dy + c), guides)
+}
+
+fn open_path(app: &A, p: PathBuf) {
+    match read_project(&p) {
+        Ok(pr) => {
+            load_project(app, pr, Some(p.clone()));
+            crate::prefs::add_recent(&p);
+            refresh_recent(app);
+            toast(app, "Project opened");
+        }
+        Err(e) => toast(app, &format!("Could not open file: {}", e)),
+    }
+}
+
+fn refresh_recent(app: &A) {
+    let m = &app.recent_menu;
+    m.remove_all();
+    let list = crate::prefs::recent();
+    let files = gio::Menu::new();
+    for p in &list {
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let dir = p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+        let item = gio::MenuItem::new(Some(&format!("{}  —  {}", name, dir)), None);
+        item.set_action_and_target_value(Some("win.open-recent"), Some(&p.to_string_lossy().to_string().to_variant()));
+        files.append_item(&item);
+    }
+    if list.is_empty() {
+        files.append(Some("No recent projects"), Some("win.none"));
+    }
+    m.append_section(None, &files);
+    if !list.is_empty() {
+        let c = gio::Menu::new();
+        c.append(Some("Clear Recent"), Some("win.clear-recent"));
+        m.append_section(None, &c);
+    }
+}
+
+/// Render the selection (or the whole diagram) at 2× and put it on the clipboard as an image.
+fn copy_image(app: &A) {
+    let (tex, what) = {
+        let mut st = app.st.borrow_mut();
+        let dark = st.dark;
+        let sel = st.sel_nodes.clone();
+        let Some(d) = st.dm() else { return };
+        render::prepare(d);
+        let d = &*d;
+        let theme = if dark { Theme::dark() } else { Theme::light() };
+        let only = !sel.is_empty();
+        let node_ok = |n: &Node| !only || sel.contains(&n.id);
+        let edge_ok = |e: &Edge| !only || (sel.contains(&e.from) && sel.contains(&e.to));
+        let map: HashMap<u64, &Node> = d.nodes.iter().map(|n| (n.id, n)).collect();
+        let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        for n in d.nodes.iter().filter(|n| node_ok(n)) {
+            b = [b[0].min(n.x), b[1].min(n.y), b[2].max(n.x + n.w), b[3].max(n.y + n.h)];
+        }
+        for e in d.edges.iter().filter(|e| edge_ok(e)) {
+            for q in render::edge_points(d, e, &map).unwrap_or_default() {
+                b = [b[0].min(q.x), b[1].min(q.y - 20.0), b[2].max(q.x), b[3].max(q.y)];
+            }
+        }
+        if b[0] > b[2] {
+            drop(st);
+            toast(app, "Nothing to copy");
+            return;
+        }
+        let (pad, k) = (24.0, 2.0);
+        let (w, h) = (((b[2] - b[0] + 2.0 * pad) * k).ceil() as i32, ((b[3] - b[1] + 2.0 * pad) * k).ceil() as i32);
+        let tex = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, w.min(16000), h.min(16000)).ok().and_then(|surf| {
+            {
+                let cr = gtk::cairo::Context::new(&surf).ok()?;
+                set(&cr, theme.bg);
+                cr.paint().ok();
+                cr.scale(k, k);
+                cr.translate(pad - b[0], pad - b[1]);
+                render::draw_diagram_where(&cr, &Paint { t: theme, icon: false, sel_edge: None }, d, None, &node_ok, &edge_ok);
+            }
+            canvas::texture_from_surface(surf)
+        });
+        (tex, if only { "Selection" } else { "Diagram" })
+    };
+    match tex {
+        Some(t) => {
+            app.window.clipboard().set_texture(&t);
+            toast(app, &format!("{} copied as image", what));
+        }
+        None => toast(app, "Could not render the image"),
+    }
 }

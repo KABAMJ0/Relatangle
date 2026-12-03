@@ -62,13 +62,41 @@ Each diagram type has its own element palette and relationship types, using stan
 - Sequence diagrams: drag along a lifeline's dashed line to create a message, and drag messages up or down to reorder them.
 - Properties editor (floating card or docked panel) to edit names, stereotypes, attributes, operations, guards, multiplicities, colours, routing and direction.
 - Undo and redo, copy, cut, paste and duplicate, box selection, align and distribute, snap to grid, orthogonal or straight connectors.
-- **Auto layout** (layered, swimlane-aware) and fit-to-window.
+- **Auto layout** (layered, swimlane-aware), fit-to-window and zoom to selection.
+- **Alignment guides**: moving elements snap to the edges and centres of other elements, with guide lines.
+- **Minimap** of the whole diagram; click or drag it to jump around.
+- **Space + drag** pans (also over elements), **pinch** to zoom on touchpads, **Alt + drag** drags a copy.
+- **Copy as image** (`Ctrl+Shift+C`): the selection, or the whole diagram, goes to the clipboard as a 2× PNG.
+- **Open Recent** in the main menu.
 - Several diagrams per project, in tabs. Projects are stored as readable JSON (`*.uml.json`) and autosaved.
 - Export to **PNG** (2×), **SVG** and **PlantUML** (light or dark).
 - **Configurable layout** (main menu → Layout…, `Ctrl+,`): sidebar left or right; properties editor as a floating card
   you can drag anywhere or docked left/right; toolbar above or below the canvas; zoom controls in any corner; show or
-  hide the element palette, tab bar and status bar. Saved in `~/.config/relatangle/layout.json`.
+  hide the element palette, tab bar, status bar, grid, minimap and performance overlay. Saved in `~/.config/relatangle/layout.json`.
 - Follows the system light/dark style. Adaptive layout for narrow windows.
+
+## Performance
+
+The canvas uses both the CPU and the GPU:
+
+- **CPU (Cairo):** the diagram is drawn into 512 px tiles, only once per change. Each tile only draws the elements
+  that touch it, and empty tiles are skipped.
+- **GPU (GTK's renderer):** every frame it just composites the cached tiles at the current position, plus the grid,
+  the minimap and the selection. **Panning never redraws the diagram.**
+- While you drag an element, only that element and its connections are redrawn each frame. When zooming, the previous
+  tiles are scaled by the GPU until the sharp ones are ready. Tiles around the viewport are pre-rendered when idle,
+  and old tiles are dropped so memory stays bounded.
+
+Measured on a 600-element / 500-relationship class diagram (`relatangle --bench <project>`):
+
+| | CPU time per frame |
+|---|---|
+| Old renderer (full redraw every frame) | 59.7 ms (≈ 17 fps max) |
+| New renderer, panning | 0.44 ms |
+| New renderer, one newly visible tile | 0.97 ms |
+
+The frame rate follows your monitor's refresh rate (vsync), so 120/144 Hz screens get 120/144 fps. Turn on
+**Layout… → Performance overlay** to see fps and render time live.
 
 ## Install on Fedora
 
@@ -188,7 +216,12 @@ is a ready-made project containing all 14.
 | Ctrl+K | Check UML rules |
 | Ctrl+U | PlantUML source |
 | Ctrl+E | Export PNG |
-| Ctrl+0 / Ctrl+1 / Ctrl+scroll | Fit / 100% / zoom |
+| Ctrl+0 / Ctrl+1 / Ctrl+2 | Fit / 100% / zoom to selection |
+| Ctrl+scroll / pinch | Zoom |
+| Space + drag, middle drag | Pan |
+| Alt + drag | Drag a copy |
+| Ctrl+Shift+C | Copy selection or diagram as image |
+| F2 | Edit the selected element |
 | F9 | Toggle sidebar |
 | Ctrl+, | Layout preferences |
 
@@ -213,6 +246,7 @@ src/layout.rs     automatic layered layout
 src/puml.rs       PlantUML generation
 src/examples.rs   sample content for each diagram type
 src/ui.rs         GTK4 / libadwaita user interface
+src/canvas.rs     GPU-composited canvas widget, tile cache, frame stats
 src/prefs.rs      saved window layout settings
 build.rs          embeds the icon into the Windows .exe
 packaging/        RPM spec, Windows bundling script and icon

@@ -34,6 +34,10 @@ pub struct Layout {
     pub show_palette: bool,
     pub show_tabs: bool,
     pub show_status: bool,
+    pub show_grid: bool,
+    pub show_minimap: bool,
+    /// Frame-rate / render-time overlay on the canvas.
+    pub show_fps: bool,
 }
 
 impl Default for Layout {
@@ -47,6 +51,9 @@ impl Default for Layout {
             show_palette: true,
             show_tabs: true,
             show_status: true,
+            show_grid: true,
+            show_minimap: true,
+            show_fps: false,
         }
     }
 }
@@ -72,6 +79,48 @@ impl Layout {
             let _ = std::fs::write(p, s);
         }
     }
+}
+
+// ───────────────────────────── recent projects ─────────────────────────────
+
+const MAX_RECENT: usize = 8;
+
+fn recent_path() -> PathBuf {
+    glib::user_config_dir().join("relatangle").join("recent.json")
+}
+
+/// Recently opened or saved projects, newest first (missing files are left out).
+pub fn recent() -> Vec<PathBuf> {
+    std::fs::read_to_string(recent_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<PathBuf>>(&s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.exists())
+        .collect()
+}
+
+fn save_recent(list: &[PathBuf]) {
+    let p = recent_path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(s) = serde_json::to_string_pretty(list) {
+        let _ = std::fs::write(p, s);
+    }
+}
+
+pub fn add_recent(path: &std::path::Path) {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut list = recent();
+    list.retain(|p| p != &path);
+    list.insert(0, path);
+    list.truncate(MAX_RECENT);
+    save_recent(&list);
+}
+
+pub fn clear_recent() {
+    save_recent(&[]);
 }
 
 #[cfg(test)]
