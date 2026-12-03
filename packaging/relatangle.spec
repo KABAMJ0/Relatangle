@@ -36,7 +36,7 @@ cargo build --release --locked
 install -Dm755 target/release/relatangle %{buildroot}%{_bindir}/relatangle
 install -Dm644 data/%{app_id}.desktop %{buildroot}%{_datadir}/applications/%{app_id}.desktop
 install -Dm644 data/icons/%{app_id}.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/%{app_id}.svg
-install -Dm644 data/%{app_id}.metainfo.xml %{buildroot}%{_metainfodir}/%{app_id}.metainfo.xml
+install -Dm644 data/%{app_id}.metainfo.xml %{buildroot}%{_datadir}/metainfo/%{app_id}.metainfo.xml
 install -Dm644 data/relatangle-mime.xml %{buildroot}%{_datadir}/mime/packages/relatangle.xml
 
 %check
@@ -47,7 +47,7 @@ cargo test --release --locked
 %{_bindir}/relatangle
 %{_datadir}/applications/%{app_id}.desktop
 %{_datadir}/icons/hicolor/scalable/apps/%{app_id}.svg
-%{_metainfodir}/%{app_id}.metainfo.xml
+%{_datadir}/metainfo/%{app_id}.metainfo.xml
 %{_datadir}/mime/packages/relatangle.xml
 
 %changelog
