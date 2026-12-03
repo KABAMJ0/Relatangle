@@ -1,5 +1,5 @@
 Name:           relatangle
-Version:        1.0.0
+Version:        1.0.1
 Release:        1%{?dist}
 Summary:        Native GNOME editor for all UML diagram types
 License:        MIT
@@ -51,5 +51,8 @@ cargo test --release --locked
 %{_datadir}/mime/packages/relatangle.xml
 
 %changelog
+* Thu Dec 03 2026 Relatangle contributors - 1.0.1-1
+- Fix crash (RefCell already borrowed) when panning the canvas
+
 * Thu Dec 03 2026 Relatangle contributors - 1.0.0-1
 - First release

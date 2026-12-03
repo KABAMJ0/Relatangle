@@ -888,14 +888,23 @@ fn active_area(app: &A) -> Option<gtk::DrawingArea> {
 }
 
 fn redraw(app: &A) {
-    let notice = app.st.borrow_mut().notice.take();
+    // Never panic if called re-entrantly while state is borrowed (e.g. from a signal
+    // emitted inside a handler): defer to the main loop instead.
+    let notice = match app.st.try_borrow_mut() {
+        Ok(mut st) => st.notice.take(),
+        Err(_) => {
+            let a = app.clone();
+            glib::idle_add_local_once(move || redraw(&a));
+            return;
+        }
+    };
     if let Some(n) = notice {
         toast(app, &n);
     }
     if let Some(a) = active_area(app) {
         a.queue_draw();
     }
-    let st = app.st.borrow();
+    let Ok(st) = app.st.try_borrow() else { return };
     if let Some(d) = st.d() {
         let rel = d.edges.len();
         let mode = if st.connect_mode {
@@ -1679,8 +1688,8 @@ fn on_drag(app: &A, ox: f64, oy: f64) {
                         *moved = true;
                     }
                 }
-                // panning shifts the world under the pointer; keep start in screen terms
-                return drop_and_redraw(app);
+                // panning shifts the world under the pointer; the start stays in screen terms
+                // (fall through: the borrow ends before redraw below)
             }
             Drag::Move { items, changed } => {
                 if !changed {
@@ -1737,10 +1746,6 @@ fn on_drag(app: &A, ox: f64, oy: f64) {
         }
         st.pointer = p;
     }
-    redraw(app);
-}
-
-fn drop_and_redraw(app: &A) {
     redraw(app);
 }
 

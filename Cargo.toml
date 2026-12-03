@@ -1,6 +1,6 @@
 [package]
 name = "relatangle"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "A native GNOME UML diagram designer for all 14 UML diagram types"
 license = "MIT"
