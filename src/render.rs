@@ -137,7 +137,12 @@ pub enum Al {
 
 fn configure(l: &pango::Layout, s: &str, f: F, center: bool) {
     let mut fd = pango::FontDescription::new();
-    fd.set_family(if f.mono { "Monospace" } else { "Sans" });
+    fd.set_family(match (f.mono, cfg!(windows)) {
+        (true, true) => "Consolas",
+        (false, true) => "Segoe UI",
+        (true, false) => "Monospace",
+        (false, false) => "Sans",
+    });
     fd.set_absolute_size(f.size * pango::SCALE as f64);
     if f.bold {
         fd.set_weight(pango::Weight::Bold);
