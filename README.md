@@ -1,6 +1,6 @@
 # Relatangle
 
-A native **GNOME** UML diagram editor written in **Rust** with **GTK4 + libadwaita**.
+A native **GNOME** UML diagram editor written in **Rust** with **GTK4 + libadwaita**, for Linux and Windows.
 It supports all **14 UML 2.5 diagram types**, checks diagrams against UML rules, and
 exports to PNG, SVG and PlantUML.
 
@@ -104,6 +104,54 @@ named `v*`, the RPM is attached to the GitHub release.
 
 Requires GTK ≥ 4.12 and libadwaita ≥ 1.5 (Fedora 40 or newer).
 
+## Install on Windows
+
+Relatangle runs on Windows with the same GTK4 + libadwaita interface. It is built with
+[MSYS2](https://www.msys2.org), which provides Rust, GTK4 and libadwaita for Windows.
+
+> Windows support is new and has had little testing so far. Please open an issue if something doesn't work.
+
+**1. Install MSYS2** from [msys2.org](https://www.msys2.org), then open the **MSYS2 UCRT64** terminal from the Start
+menu. It has to be *UCRT64*, not the plain "MSYS2 MSYS" terminal. All commands below go in that terminal.
+
+**2. Install the build tools and libraries:**
+
+```bash
+pacman -S --needed git mingw-w64-ucrt-x86_64-rust mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-libadwaita mingw-w64-ucrt-x86_64-librsvg mingw-w64-ucrt-x86_64-adwaita-icon-theme
+```
+
+**3. Get the code and build it** (the first build takes a few minutes):
+
+```bash
+git clone https://github.com/KABAMJ0/Relatangle && cd Relatangle
+```
+
+```bash
+cargo build --release
+```
+
+**4. Run it** from the same terminal:
+
+```bash
+./target/release/relatangle.exe
+```
+
+The program is at `target\release\relatangle.exe` inside the project folder, by default
+`C:\msys64\home\<your-username>\Relatangle`. Started from Explorer or PowerShell it can't find the GTK DLLs; use
+step 5 for a version you can double-click.
+
+**5. Make a standalone folder** (optional) that runs without MSYS2, so you can double-click it, copy it to another
+PC or zip it up:
+
+```bash
+packaging/windows/bundle.sh /ucrt64 target/release/relatangle.exe
+```
+
+This creates `dist\Relatangle\` with the program, the DLLs it needs, icons and an example project. Start it with
+`dist\Relatangle\bin\relatangle.exe` (right-click → *Send to → Desktop* for a shortcut).
+
+Settings and autosave are stored in `%LOCALAPPDATA%\relatangle`.
+
 ## Command line
 
 ```bash
@@ -161,6 +209,9 @@ src/layout.rs     automatic layered layout
 src/puml.rs       PlantUML generation
 src/examples.rs   sample content for each diagram type
 src/ui.rs         GTK4 / libadwaita user interface
+src/prefs.rs      saved window layout settings
+build.rs          embeds the icon into the Windows .exe
+packaging/        RPM spec, Windows bundling script and icon
 ```
 
 ## License
