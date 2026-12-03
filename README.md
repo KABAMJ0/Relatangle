@@ -56,11 +56,14 @@ Each diagram type has its own element palette and relationship types, using stan
 - Drag elements from the sidebar palette or double-click the canvas to add them.
 - Drag the **+** handle of a selected element to connect it. Drop on empty space to create and connect a new element.
 - Sequence diagrams: drag along a lifeline's dashed line to create a message, and drag messages up or down to reorder them.
-- Inspector panel to edit names, stereotypes, attributes, operations, guards, multiplicities, colours, routing and direction.
+- Properties editor (floating card or docked panel) to edit names, stereotypes, attributes, operations, guards, multiplicities, colours, routing and direction.
 - Undo and redo, copy, cut, paste and duplicate, box selection, align and distribute, snap to grid, orthogonal or straight connectors.
 - **Auto layout** (layered, swimlane-aware) and fit-to-window.
 - Several diagrams per project, in tabs. Projects are stored as readable JSON (`*.uml.json`) and autosaved.
 - Export to **PNG** (2×), **SVG** and **PlantUML** (light or dark).
+- **Configurable layout** (main menu → Layout…, `Ctrl+,`): sidebar left or right; properties editor as a floating card
+  you can drag anywhere or docked left/right; toolbar above or below the canvas; zoom controls in any corner; show or
+  hide the element palette, tab bar and status bar. Saved in `~/.config/relatangle/layout.json`.
 - Follows the system light/dark style. Adaptive layout for narrow windows.
 
 ## Install on Fedora
@@ -135,6 +138,7 @@ is a ready-made project containing all 14.
 | Ctrl+E | Export PNG |
 | Ctrl+0 / Ctrl+1 / Ctrl+scroll | Fit / 100% / zoom |
 | F9 | Toggle sidebar |
+| Ctrl+, | Layout preferences |
 
 ## All examples
 

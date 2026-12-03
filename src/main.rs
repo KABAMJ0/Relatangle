@@ -1,6 +1,7 @@
 mod examples;
 mod layout;
 mod model;
+mod prefs;
 mod puml;
 mod render;
 mod ui;

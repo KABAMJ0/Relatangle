@@ -54,6 +54,7 @@ cargo test --release --locked
 * Thu Dec 03 2026 Relatangle contributors - 1.0.1-1
 - Fix crash (RefCell already borrowed) when panning the canvas
 - Properties editor is now a floating card above the canvas
+- Configurable layout (Layout… in the main menu)
 
 * Thu Dec 03 2026 Relatangle contributors - 1.0.0-1
 - First release

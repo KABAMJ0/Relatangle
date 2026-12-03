@@ -4,6 +4,7 @@ use crate::layout;
 use crate::model::*;
 use crate::puml;
 use crate::render::{self, *};
+use crate::prefs::{Corner, Layout, PropsPos};
 use crate::validate::{self, Severity, Target};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -448,6 +449,19 @@ pub struct App {
     zoom_label: gtk::Button,
     props_box: gtk::Box,
     props_rev: gtk::Revealer,
+    props_card: gtk::Box,
+    props_scroll: gtk::ScrolledWindow,
+    props_head: gtk::Box,
+    split: adw::OverlaySplitView,
+    side_header: adw::HeaderBar,
+    hbox: gtk::Box,
+    content_tv: adw::ToolbarView,
+    toolbar: gtk::Box,
+    status_bar: gtk::Box,
+    tab_bar: adw::TabBar,
+    zoom_box: gtk::Box,
+    palette_section: [gtk::Widget; 2],
+    layout: RefCell<Layout>,
     toast: adw::ToastOverlay,
     connect_btn: gtk::ToggleButton,
     edge_dd: gtk::DropDown,
@@ -495,6 +509,10 @@ const CSS: &str = r#"
 .zoom-box button { min-width: 34px; }
 .props-card { background: @popover_bg_color; color: @popover_fg_color; border-radius: 12px; border: 1px solid alpha(currentColor, 0.10); box-shadow: 0 4px 16px alpha(black, 0.30), 0 1px 3px alpha(black, 0.20); margin: 6px; }
 .props-head { padding: 6px 6px 6px 14px; }
+.props-card.docked { border-radius: 0; box-shadow: none; margin: 0; border: none; background: @sidebar_bg_color; }
+.props-card.dock-left { border-right: 1px solid alpha(currentColor, 0.08); }
+.props-card.dock-right { border-left: 1px solid alpha(currentColor, 0.08); }
+.canvas-toolbar.at-bottom { border-bottom: none; border-top: 1px solid alpha(currentColor, 0.08); }
 .swatch { min-width: 24px; min-height: 24px; padding: 0; border-radius: 999px; border: 2px solid transparent; }
 .swatch.selected { border-color: @view_fg_color; }
 .swatch-0 { background: #3584e4; } .swatch-1 { background: #9141ac; } .swatch-2 { background: #26a269; }
@@ -563,8 +581,8 @@ pub fn build(gapp: &adw::Application, open_file: Option<PathBuf>) {
         .child(&diagram_list)
         .build();
     side_box.append(&sc1);
-    let lbl = gtk::Label::builder().label("ELEMENTS").xalign(0.0).css_classes(["sidebar-section"]).build();
-    side_box.append(&lbl);
+    let pal_lbl = gtk::Label::builder().label("ELEMENTS").xalign(0.0).css_classes(["sidebar-section"]).build();
+    side_box.append(&pal_lbl);
     let sc2 = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vexpand(true)
@@ -600,6 +618,7 @@ pub fn build(gapp: &adw::Application, open_file: Option<PathBuf>) {
     main_menu.append_section(None, &s1);
     let s2 = gio::Menu::new();
     s2.append(Some("Toggle Light / Dark"), Some("win.toggle-theme"));
+    s2.append(Some("Layout…"), Some("win.layout"));
     s2.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
     s2.append(Some("About Relatangle"), Some("win.about"));
     main_menu.append_section(None, &s2);
@@ -751,17 +770,12 @@ pub fn build(gapp: &adw::Application, open_file: Option<PathBuf>) {
         .transition_duration(150)
         .child(&props_card)
         .reveal_child(false)
-        .halign(gtk::Align::End)
-        .valign(gtk::Align::Start)
-        .margin_top(12)
-        .margin_end(12)
-        .margin_bottom(64)
+        .hexpand(false)
         .build();
     {
         let r = props_rev.clone();
         props_close.connect_clicked(move |_| r.set_reveal_child(false));
     }
-    overlay.add_overlay(&props_rev);
 
     let empty_btn = gtk::Button::builder().label("New Diagram").css_classes(["suggested-action", "pill"]).halign(gtk::Align::Center).build();
     empty_btn.set_action_name(Some("win.new-diagram"));
@@ -865,6 +879,19 @@ pub fn build(gapp: &adw::Application, open_file: Option<PathBuf>) {
         zoom_label,
         props_box,
         props_rev,
+        props_card,
+        props_scroll,
+        props_head,
+        split: split.clone(),
+        side_header,
+        hbox,
+        content_tv,
+        toolbar,
+        status_bar,
+        tab_bar,
+        zoom_box,
+        palette_section: [pal_lbl.upcast(), sc2.upcast()],
+        layout: RefCell::new(Layout::load()),
         toast,
         connect_btn,
         edge_dd,
@@ -879,6 +906,8 @@ pub fn build(gapp: &adw::Application, open_file: Option<PathBuf>) {
 
     setup_actions(&app);
     connect_signals(&app, &snap_chk);
+    apply_layout(&app);
+    setup_props_drag(&app);
 
     {
         let a = app.clone();
@@ -2731,6 +2760,7 @@ fn setup_actions(app: &A) {
             split.set_show_sidebar(!split.shows_sidebar());
         }
     });
+    action(app, "layout", &["<Ctrl>comma"], layout_dialog);
     action(app, "toggle-theme", &[], |_| {
         let sm = adw::StyleManager::default();
         sm.set_color_scheme(if sm.is_dark() { adw::ColorScheme::ForceLight } else { adw::ColorScheme::ForceDark });
@@ -3111,6 +3141,7 @@ fn shortcuts_dialog(app: &A) {
                 ("Ctrl+E", "Export PNG"),
                 ("Ctrl+U", "PlantUML source"),
                 ("F9", "Toggle sidebar"),
+                ("Ctrl+,", "Layout preferences"),
             ],
         ),
     ];
@@ -3319,4 +3350,267 @@ pub fn examples_project() -> Project {
         p.diagrams.push(d);
     }
     p
+}
+
+// ───────────────────────────── configurable layout ─────────────────────────────
+
+/// Place every movable part of the window according to the saved layout.
+fn apply_layout(app: &A) {
+    let l = app.layout.borrow().clone();
+
+    app.split.set_sidebar_position(if l.sidebar_right { gtk::PackType::End } else { gtk::PackType::Start });
+    // window buttons belong to whichever header bar sits at that edge of the window
+    app.side_header.set_show_end_title_buttons(l.sidebar_right);
+    app.side_header.set_show_start_title_buttons(!l.sidebar_right);
+
+    // toolbar above the canvas or below it (always above the status bar)
+    app.content_tv.remove(&app.toolbar);
+    app.content_tv.remove(&app.status_bar);
+    if l.toolbar_bottom {
+        app.toolbar.add_css_class("at-bottom");
+        app.content_tv.add_bottom_bar(&app.toolbar);
+    } else {
+        app.toolbar.remove_css_class("at-bottom");
+        app.content_tv.add_top_bar(&app.toolbar);
+    }
+    app.content_tv.add_bottom_bar(&app.status_bar);
+    app.status_bar.set_visible(l.show_status);
+    app.tab_bar.set_visible(l.show_tabs);
+    for w in &app.palette_section {
+        w.set_visible(l.show_palette);
+    }
+
+    let z = &app.zoom_box;
+    let (h, v) = match l.zoom {
+        Corner::TopLeft => (gtk::Align::Start, gtk::Align::Start),
+        Corner::TopRight => (gtk::Align::End, gtk::Align::Start),
+        Corner::BottomLeft => (gtk::Align::Start, gtk::Align::End),
+        Corner::BottomRight => (gtk::Align::End, gtk::Align::End),
+    };
+    z.set_halign(h);
+    z.set_valign(v);
+    for f in [gtk::Widget::set_margin_start, gtk::Widget::set_margin_end, gtk::Widget::set_margin_top, gtk::Widget::set_margin_bottom] {
+        f(z.upcast_ref(), 18);
+    }
+
+    // properties editor: floating card in the canvas overlay, or docked beside the canvas
+    let r = &app.props_rev;
+    if let Some(parent) = r.parent() {
+        if parent == *app.overlay.upcast_ref::<gtk::Widget>() {
+            app.overlay.remove_overlay(r);
+        } else if let Ok(b) = parent.downcast::<gtk::Box>() {
+            b.remove(r);
+        }
+    }
+    let card = &app.props_card;
+    for c in ["docked", "dock-left", "dock-right"] {
+        card.remove_css_class(c);
+    }
+    match l.props {
+        PropsPos::Floating => {
+            r.set_transition_type(gtk::RevealerTransitionType::Crossfade);
+            r.set_valign(gtk::Align::Start);
+            r.set_margin_top(12);
+            r.set_margin_bottom(if matches!(l.zoom, Corner::BottomLeft | Corner::BottomRight) { 64 } else { 12 });
+            match l.float_pos {
+                Some((x, y)) => {
+                    r.set_halign(gtk::Align::Start);
+                    r.set_margin_start(x.max(0));
+                    r.set_margin_top(y.max(0));
+                    r.set_margin_end(0);
+                }
+                None => {
+                    r.set_halign(gtk::Align::End);
+                    r.set_margin_start(0);
+                    r.set_margin_end(12);
+                }
+            }
+            app.props_scroll.set_vexpand(false);
+            app.props_head.set_cursor_from_name(Some("grab"));
+            app.props_head.set_tooltip_text(Some("Drag to move"));
+            app.overlay.add_overlay(r);
+        }
+        PropsPos::DockLeft | PropsPos::DockRight => {
+            let left = l.props == PropsPos::DockLeft;
+            r.set_transition_type(if left { gtk::RevealerTransitionType::SlideRight } else { gtk::RevealerTransitionType::SlideLeft });
+            r.set_halign(gtk::Align::Fill);
+            r.set_valign(gtk::Align::Fill);
+            for f in [gtk::Widget::set_margin_start, gtk::Widget::set_margin_end, gtk::Widget::set_margin_top, gtk::Widget::set_margin_bottom] {
+                f(r.upcast_ref(), 0);
+            }
+            card.add_css_class("docked");
+            card.add_css_class(if left { "dock-left" } else { "dock-right" });
+            app.props_scroll.set_vexpand(true);
+            app.props_head.set_cursor(None::<&gdk::Cursor>);
+            app.props_head.set_tooltip_text(None);
+            if left {
+                app.hbox.prepend(r);
+            } else {
+                app.hbox.append(r);
+            }
+        }
+    }
+}
+
+fn update_layout(app: &A, f: impl FnOnce(&mut Layout)) {
+    {
+        let mut l = app.layout.borrow_mut();
+        f(&mut l);
+        l.save();
+    }
+    apply_layout(app);
+}
+
+/// Drag the floating properties card around by its title bar.
+fn setup_props_drag(app: &A) {
+    let g = gtk::GestureDrag::new();
+    let start = Rc::new(Cell::new((0.0f64, 0.0f64)));
+    {
+        let (a, start) = (app.clone(), start.clone());
+        g.connect_drag_begin(move |g, _, _| {
+            if a.layout.borrow().props != PropsPos::Floating {
+                g.set_state(gtk::EventSequenceState::Denied);
+                return;
+            }
+            let p = a
+                .props_rev
+                .compute_point(&a.overlay, &gtk::graphene::Point::new(0.0, 0.0))
+                .map(|p| (p.x() as f64, p.y() as f64))
+                .unwrap_or((0.0, 0.0));
+            start.set(p);
+            a.props_head.set_cursor_from_name(Some("grabbing"));
+        });
+    }
+    {
+        let (a, start) = (app.clone(), start.clone());
+        g.connect_drag_update(move |_, dx, dy| {
+            if dx.abs() + dy.abs() < 3.0 {
+                return;
+            }
+            let (sx, sy) = start.get();
+            let max_x = (a.overlay.width() - a.props_rev.width()).max(0) as f64;
+            let max_y = (a.overlay.height() - 48).max(0) as f64;
+            let x = (sx + dx).clamp(0.0, max_x) as i32;
+            let y = (sy + dy).clamp(0.0, max_y) as i32;
+            let r = &a.props_rev;
+            r.set_halign(gtk::Align::Start);
+            r.set_margin_end(0);
+            r.set_margin_start(x);
+            r.set_margin_top(y);
+            a.layout.borrow_mut().float_pos = Some((x, y));
+        });
+    }
+    {
+        let a = app.clone();
+        g.connect_drag_end(move |_, _, _| {
+            if a.layout.borrow().props == PropsPos::Floating {
+                a.props_head.set_cursor_from_name(Some("grab"));
+                a.layout.borrow().save();
+            }
+        });
+    }
+    app.props_head.add_controller(g);
+}
+
+fn layout_dialog(app: &A) {
+    let dlg = adw::PreferencesDialog::builder().title("Layout").build();
+    let page = adw::PreferencesPage::builder().title("Layout").icon_name("view-grid-symbolic").build();
+    let l = app.layout.borrow().clone();
+
+    let combo = |title: &str, sub: &str, items: &[&str], sel: u32, f: Box<dyn Fn(&mut Layout, u32)>| {
+        let row = adw::ComboRow::builder().title(title).subtitle(sub).build();
+        row.set_model(Some(&gtk::StringList::new(items)));
+        row.set_selected(sel);
+        let a = app.clone();
+        row.connect_selected_notify(move |r| {
+            let i = r.selected();
+            update_layout(&a, |l| f(l, i));
+        });
+        row
+    };
+    let switch = |title: &str, sub: &str, on: bool, f: Box<dyn Fn(&mut Layout, bool)>| {
+        let row = adw::SwitchRow::builder().title(title).subtitle(sub).active(on).build();
+        let a = app.clone();
+        row.connect_active_notify(move |r| {
+            let v = r.is_active();
+            update_layout(&a, |l| f(l, v));
+        });
+        row
+    };
+
+    let panels = adw::PreferencesGroup::builder().title("Panels").build();
+    panels.add(&combo(
+        "Sidebar",
+        "Diagram list and element palette",
+        &["Left", "Right"],
+        l.sidebar_right as u32,
+        Box::new(|l, i| l.sidebar_right = i == 1),
+    ));
+    let props_sel = match l.props {
+        PropsPos::Floating => 0,
+        PropsPos::DockLeft => 1,
+        PropsPos::DockRight => 2,
+    };
+    panels.add(&combo(
+        "Properties editor",
+        "Floating card can be dragged by its title",
+        &["Floating card", "Docked left", "Docked right"],
+        props_sel,
+        Box::new(|l, i| {
+            l.props = match i {
+                1 => PropsPos::DockLeft,
+                2 => PropsPos::DockRight,
+                _ => PropsPos::Floating,
+            }
+        }),
+    ));
+    let reset_pos = gtk::Button::builder().label("Reset").valign(gtk::Align::Center).build();
+    let pos_row = adw::ActionRow::builder().title("Floating card position").subtitle("Move it back to the top-right corner").build();
+    pos_row.add_suffix(&reset_pos);
+    {
+        let a = app.clone();
+        reset_pos.connect_clicked(move |_| update_layout(&a, |l| l.float_pos = None));
+    }
+    panels.add(&pos_row);
+    page.add(&panels);
+
+    let controls = adw::PreferencesGroup::builder().title("Toolbar and Controls").build();
+    controls.add(&combo(
+        "Toolbar",
+        "Element, relationship, layout and export tools",
+        &["Above canvas", "Below canvas"],
+        l.toolbar_bottom as u32,
+        Box::new(|l, i| l.toolbar_bottom = i == 1),
+    ));
+    let corners = [Corner::BottomRight, Corner::BottomLeft, Corner::TopRight, Corner::TopLeft];
+    controls.add(&combo(
+        "Zoom controls",
+        "Corner of the canvas",
+        &["Bottom right", "Bottom left", "Top right", "Top left"],
+        corners.iter().position(|c| *c == l.zoom).unwrap_or(0) as u32,
+        Box::new(move |l, i| l.zoom = corners[i as usize % 4]),
+    ));
+    page.add(&controls);
+
+    let show = adw::PreferencesGroup::builder().title("Show").build();
+    show.add(&switch("Element palette", "In the sidebar, below the diagram list", l.show_palette, Box::new(|l, v| l.show_palette = v)));
+    show.add(&switch("Tab bar", "Open diagrams as tabs", l.show_tabs, Box::new(|l, v| l.show_tabs = v)));
+    show.add(&switch("Status bar", "Counts, hints and the Snap to grid toggle", l.show_status, Box::new(|l, v| l.show_status = v)));
+    page.add(&show);
+
+    let reset = adw::PreferencesGroup::new();
+    let reset_all = gtk::Button::builder().label("Reset Layout to Defaults").halign(gtk::Align::Center).css_classes(["pill"]).build();
+    {
+        let (a, d) = (app.clone(), dlg.clone());
+        reset_all.connect_clicked(move |_| {
+            update_layout(&a, |l| *l = Layout::default());
+            d.close();
+            layout_dialog(&a);
+        });
+    }
+    reset.add(&reset_all);
+    page.add(&reset);
+
+    dlg.add(&page);
+    dlg.present(Some(&app.window));
 }
