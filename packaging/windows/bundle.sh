@@ -22,6 +22,7 @@ LOADERS=lib/gdk-pixbuf-2.0/2.10.0/loaders
 
 rm -rf "$OUT"
 mkdir -p "$OUT/bin" "$OUT/$LOADERS" "$OUT/share/glib-2.0/schemas" "$OUT/share/icons"
+OUT=$(cd "$OUT" && pwd) # absolute: some steps below run from inside $OUT
 cp "$EXE" "$OUT/bin/relatangle.exe"
 
 # Image loaders GTK needs for icons (SVG via librsvg, PNG).
