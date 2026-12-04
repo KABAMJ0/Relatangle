@@ -150,6 +150,12 @@ Relatangle runs on Windows with the same GTK4 + libadwaita interface. It is buil
 
 > Windows support is new and has had little testing so far. Please open an issue if something doesn't work.
 
+**Easiest: the portable zip.** Download `Relatangle-<version>-windows-x64.zip` from the
+[latest release](https://github.com/KABAMJ0/Relatangle/releases/latest), unzip it anywhere and run
+`Relatangle\bin\relatangle.exe`. Nothing to install; everything GTK needs is inside the folder.
+
+To build it yourself instead:
+
 **1. Install MSYS2** from [msys2.org](https://www.msys2.org), then open the **MSYS2 UCRT64** terminal from the Start
 menu. It has to be *UCRT64*, not the plain "MSYS2 MSYS" terminal. All commands below go in that terminal.
 
