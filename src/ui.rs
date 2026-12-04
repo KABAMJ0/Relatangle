@@ -3685,7 +3685,17 @@ struct Engine {
     params: Option<TileParams>,
     mini: Option<Minimap>,
     stats: canvas::Stats,
+    /// What is baked into the current tiles: per-item hash + extent, and stacking order.
+    /// Used to redraw only the tiles touched by what actually changed.
+    items: HashMap<ItemKey, (u64, [f64; 4])>,
+    order: Vec<ItemKey>,
+    items_content: u64,
+    items_key: Option<canvas::TileKey>,
 }
+
+/// (is_node, id)
+type ItemKey = (bool, u64);
+const NO_EXTENT: [f64; 4] = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
 
 /// What the cached tiles were rendered with (used by the idle pre-renderer).
 #[derive(Clone)]
@@ -3819,7 +3829,8 @@ fn snapshot_canvas(app: &A, did: u64, wdg: &canvas::Canvas, sn: &gtk::Snapshot) 
     } else {
         render::diagram_hash(d, &|n| !ex_nodes.contains(&n.id), &|e| !ex_edges.contains(&e.id)) ^ 0x9e37_79b9
     };
-    let key = canvas::TileKey::new(content, v.zoom, scale, st.dark);
+    // the key holds what affects every tile; content changes are handled per item below
+    let key = canvas::TileKey::new(0, v.zoom, scale, st.dark);
     let prev = eng.params.clone();
     let other_changed = prev.as_ref().map_or(true, |p| p.content != content || p.scale != scale || p.dark != st.dark);
     let zoom_changed = prev.as_ref().map_or(false, |p| p.zoom != v.zoom);
@@ -3831,6 +3842,27 @@ fn snapshot_canvas(app: &A, did: u64, wdg: &canvas::Canvas, sn: &gtk::Snapshot) 
         eng.stale = Some((z0, std::mem::take(&mut eng.tiles).into_textures()));
     }
     eng.tiles.set_key(key);
+    if eng.items_key != Some(key) || eng.items_content != content {
+        let (items, order) = item_map(d, &ex_nodes, &ex_edges);
+        if eng.items_key == Some(key) {
+            match dirty_rects(&eng.items, &eng.order, &items, &order) {
+                Some(rects) => {
+                    // redraw only tiles touching the old or new place of something that changed
+                    let tw = canvas::TILE as f64 / scale / v.zoom; // tile size in world units
+                    let n = eng.tiles.invalidate(|(i, j)| {
+                        let r = [i as f64 * tw, j as f64 * tw, (i + 1) as f64 * tw, (j + 1) as f64 * tw];
+                        rects.iter().any(|x| render::intersects(&r, x))
+                    });
+                    eng.stats.tiles_invalidated += n;
+                }
+                None => eng.tiles.clear(), // stacking order changed: everything may differ
+            }
+        }
+        eng.items = items;
+        eng.order = order;
+        eng.items_content = content;
+        eng.items_key = Some(key);
+    }
     let tp = TileParams { content, zoom: v.zoom, scale, dark: st.dark, ex_nodes: ex_nodes.clone(), ex_edges: ex_edges.clone() };
     eng.params = Some(tp.clone());
 
@@ -3918,12 +3950,13 @@ fn snapshot_canvas(app: &A, did: u64, wdg: &canvas::Canvas, sn: &gtk::Snapshot) 
     eng.stats.frame(t0.elapsed());
     if layout.show_fps {
         let s = format!(
-            "{} fps · {:.2} ms CPU/frame · {} tiles ({} cached, {} rendered)",
+            "{} fps · {:.2} ms CPU/frame · {} tiles ({} cached, {} rendered, {} invalidated)",
             eng.stats.fps(),
             eng.stats.cpu_ms(),
             visible,
             eng.tiles.textures(),
-            eng.stats.tiles_rendered
+            eng.stats.tiles_rendered,
+            eng.stats.tiles_invalidated
         );
         let cr = sn.append_cairo(&rect(8.0, 8.0, 560.0, 26.0));
         let (tw, _) = render::measure(&s, render::SMALL);
@@ -4457,5 +4490,166 @@ fn draw_minimap_shapes(cr: &gtk::cairo::Context, d: &Diagram, theme: Theme, px: 
             cr.rectangle(n.x, n.y, n.w.max(one), (n.h * 0.3).min(36.0).max(one).min(n.h.max(one)));
         }
         cr.fill().ok();
+    }
+}
+
+/// Per-item fingerprint and extent of everything drawn into the tiles, plus the drawing order.
+fn item_map(d: &Diagram, ex_nodes: &HashSet<u64>, ex_edges: &HashSet<u64>) -> (HashMap<ItemKey, (u64, [f64; 4])>, Vec<ItemKey>) {
+    use std::hash::Hasher;
+    let map: HashMap<u64, &Node> = d.nodes.iter().map(|n| (n.id, n)).collect();
+    let seq = d.dtype == DT::Sequence;
+    // sequence messages are offset by activation bars, so every message depends on them
+    let act = if seq {
+        let mut h = render::Fx::default();
+        d.nodes.iter().filter(|n| n.kind == NK::Activation).for_each(|n| render::hash_node(&mut h, n));
+        h.finish()
+    } else {
+        0
+    };
+    let mut items = HashMap::with_capacity(d.nodes.len() + d.edges.len());
+    for n in d.nodes.iter().filter(|n| !ex_nodes.contains(&n.id)) {
+        let mut h = render::Fx::default();
+        render::hash_node(&mut h, n);
+        items.insert((true, n.id), (h.finish(), render::node_extent(n)));
+    }
+    for e in d.edges.iter().filter(|e| !ex_edges.contains(&e.id)) {
+        // an edge's route and label depend on both ends
+        let mut h = render::Fx::default();
+        render::hash_edge(&mut h, e);
+        for id in [e.from, e.to] {
+            if let Some(n) = map.get(&id) {
+                render::hash_node(&mut h, n);
+            }
+        }
+        h.write_u64(act);
+        items.insert((false, e.id), (h.finish(), render::edge_extent(d, e, &map).unwrap_or(NO_EXTENT)));
+    }
+    let (conts, regular, frags) = render::draw_order(d);
+    let mut order = Vec::with_capacity(items.len());
+    let push_nodes = |v: Vec<usize>, o: &mut Vec<ItemKey>| {
+        o.extend(v.into_iter().map(|i| d.nodes[i].id).filter(|id| !ex_nodes.contains(id)).map(|id| (true, id)))
+    };
+    let push_edges = |o: &mut Vec<ItemKey>| o.extend(d.edges.iter().filter(|e| !ex_edges.contains(&e.id)).map(|e| (false, e.id)));
+    push_nodes(conts, &mut order);
+    if !seq {
+        push_edges(&mut order);
+    }
+    push_nodes(regular, &mut order);
+    if seq {
+        push_edges(&mut order);
+    }
+    push_nodes(frags, &mut order);
+    (items, order)
+}
+
+/// World rects to redraw between two item maps, or None if the stacking order changed
+/// (then every tile has to be redrawn).
+fn dirty_rects(
+    old: &HashMap<ItemKey, (u64, [f64; 4])>,
+    old_order: &[ItemKey],
+    new: &HashMap<ItemKey, (u64, [f64; 4])>,
+    new_order: &[ItemKey],
+) -> Option<Vec<[f64; 4]>> {
+    let mut rects = vec![];
+    for (k, (h, ext)) in new {
+        match old.get(k) {
+            Some((oh, _)) if oh == h => {}
+            Some((_, oext)) => {
+                rects.push(*oext);
+                rects.push(*ext);
+            }
+            None => rects.push(*ext),
+        }
+    }
+    for (k, (_, oext)) in old {
+        if !new.contains_key(k) {
+            rects.push(*oext);
+        }
+    }
+    // items present before and after must still be stacked the same way
+    let a = old_order.iter().filter(|k| new.contains_key(k));
+    let b = new_order.iter().filter(|k| old.contains_key(k));
+    if !a.eq(b) {
+        return None;
+    }
+    rects.retain(|r| r[0] <= r[2]);
+    Some(rects)
+}
+
+#[cfg(test)]
+mod dirty_tests {
+    use super::*;
+
+    fn diagram() -> Diagram {
+        serde_json::from_str(
+            r#"{"id":1,"name":"d","type":"class","nodes":[
+                {"id":1,"kind":"class","x":0,"y":0,"w":160,"h":80,"name":"A"},
+                {"id":2,"kind":"class","x":2000,"y":0,"w":160,"h":80,"name":"B"},
+                {"id":3,"kind":"class","x":4000,"y":0,"w":160,"h":80,"name":"C"}],
+              "edges":[{"id":10,"kind":"association","from":1,"to":2}]}"#,
+        )
+        .unwrap()
+    }
+
+    fn rects(a: &Diagram, b: &Diagram) -> Option<Vec<[f64; 4]>> {
+        let none = HashSet::new();
+        let (oi, oo) = item_map(a, &none, &none);
+        let (ni, no) = item_map(b, &none, &none);
+        dirty_rects(&oi, &oo, &ni, &no)
+    }
+
+    #[test]
+    fn unchanged_diagram_has_nothing_to_redraw() {
+        let d = diagram();
+        assert_eq!(rects(&d, &d), Some(vec![]));
+    }
+
+    #[test]
+    fn moving_a_node_dirties_old_and_new_place_and_its_edges_only() {
+        let a = diagram();
+        let mut b = diagram();
+        b.nodes[0].x = 300.0; // move A
+        let r = rects(&a, &b).unwrap();
+        // A (old + new) and the A–B edge (old + new); C far away is untouched
+        assert_eq!(r.len(), 4);
+        let c = render::node_extent(&b.nodes[2]);
+        assert!(!r.iter().any(|x| render::intersects(x, &c)));
+        assert!(r.iter().any(|x| render::intersects(x, &render::node_extent(&a.nodes[0]))));
+        assert!(r.iter().any(|x| render::intersects(x, &render::node_extent(&b.nodes[0]))));
+    }
+
+    #[test]
+    fn renaming_dirties_the_node_and_attached_edges() {
+        let a = diagram();
+        let mut b = diagram();
+        b.nodes[2].name = "Renamed".into(); // C has no edges
+        assert_eq!(rects(&a, &b).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn delete_and_add_are_dirty() {
+        let a = diagram();
+        let mut b = diagram();
+        b.nodes.remove(2);
+        assert_eq!(rects(&a, &b).unwrap().len(), 1);
+        assert_eq!(rects(&b, &a).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn restacking_redraws_everything() {
+        let a = diagram();
+        let mut b = diagram();
+        b.nodes.swap(0, 2); // "bring to front" / "send to back"
+        assert_eq!(rects(&a, &b), None);
+    }
+
+    #[test]
+    fn excluded_items_leave_the_tiles() {
+        // starting a drag takes the dragged node and its edges out of the tiles
+        let d = diagram();
+        let none = HashSet::new();
+        let (oi, oo) = item_map(&d, &none, &none);
+        let (ni, no) = item_map(&d, &[1].into(), &[10].into());
+        assert_eq!(dirty_rects(&oi, &oo, &ni, &no).unwrap().len(), 2);
     }
 }

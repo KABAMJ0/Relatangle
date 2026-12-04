@@ -161,6 +161,17 @@ impl Tiles {
         }
     }
 
+    /// Drop only the tiles for which `stale` returns true (partial invalidation).
+    pub fn invalidate(&mut self, stale: impl Fn((i64, i64)) -> bool) -> usize {
+        let before = self.tiles.len();
+        self.tiles.retain(|ij, _| !stale(*ij));
+        before - self.tiles.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.tiles.clear();
+    }
+
     pub fn begin_frame(&mut self) {
         self.frame += 1;
     }
@@ -225,6 +236,7 @@ pub struct Stats {
     frames: std::collections::VecDeque<Instant>,
     cpu: Duration,
     pub tiles_rendered: usize,
+    pub tiles_invalidated: usize,
 }
 
 impl Stats {

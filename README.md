@@ -84,7 +84,8 @@ The canvas uses both the CPU and the GPU:
 - **GPU (GTK's renderer):** every frame it just composites the cached tiles at the current position, plus the grid,
   the minimap and the selection. **Panning never redraws the diagram.**
 - While you drag an element, only that element and its connections are redrawn each frame. When zooming, the previous
-  tiles are scaled by the GPU until the sharp ones are ready. Tiles around the viewport are pre-rendered when idle,
+  tiles are scaled by the GPU until the sharp ones are ready. When an edit is done, only the tiles that the changed
+  elements touched (old and new position) are redrawn, not the whole view. Tiles around the viewport are pre-rendered when idle,
   and old tiles are dropped so memory stays bounded.
 
 Element sizes are cached and only re-measured when an element's text changes, and changes are detected with a
