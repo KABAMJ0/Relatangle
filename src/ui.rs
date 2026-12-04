@@ -3652,6 +3652,25 @@ fn layout_dialog(app: &A) {
     show.add(&switch("Performance overlay", "Frames per second and render time", l.show_fps, Box::new(|l, v| l.show_fps = v)));
     page.add(&show);
 
+    let perf = adw::PreferencesGroup::builder().title("Performance").build();
+    {
+        let row = adw::SwitchRow::builder()
+            .title("GPU rendering")
+            .subtitle("Draw with the graphics card instead of the CPU. Takes effect after restarting Relatangle")
+            .active(l.gpu_rendering)
+            .build();
+        let a = app.clone();
+        row.connect_active_notify(move |r| {
+            let on = r.is_active();
+            if a.layout.borrow().gpu_rendering != on {
+                update_layout(&a, |l| l.gpu_rendering = on);
+                toast(&a, "Restart Relatangle to apply the renderer change");
+            }
+        });
+        perf.add(&row);
+    }
+    page.add(&perf);
+
     let reset = adw::PreferencesGroup::new();
     let reset_all = gtk::Button::builder().label("Reset Layout to Defaults").halign(gtk::Align::Center).css_classes(["pill"]).build();
     {

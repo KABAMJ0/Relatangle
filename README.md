@@ -81,7 +81,7 @@ The canvas uses both the CPU and the GPU:
 
 - **CPU (Cairo):** the diagram is drawn into 512 px tiles, only once per change. Each tile only draws the elements
   that touch it, and empty tiles are skipped.
-- **GPU (GTK's renderer):** every frame it just composites the cached tiles at the current position, plus the grid,
+- **GPU (GTK's renderer, when GPU rendering is on):** every frame it just composites the cached tiles at the current position, plus the grid,
   the minimap and the selection. **Panning never redraws the diagram.**
 - While you drag an element, only that element and its connections are redrawn each frame. When zooming, the previous
   tiles are scaled by the GPU until the sharp ones are ready. When an edit is done, only the tiles that the changed
@@ -104,6 +104,11 @@ fast hash, so dragging stays cheap however big the diagram is. Measured with `re
 nothing is pre-rendered in the background, which is plenty for diagramming and easy on laptop batteries. Turn it
 off for full speed: the frame rate then follows your monitor's refresh rate (vsync), so 120/144 Hz screens get
 120/144 fps. Turn on **Layout… → Performance overlay** to see fps and render time live.
+
+**GPU rendering** is **off by default**: GTK then draws the window in software with Cairo, which works on every
+machine and driver (the tile cache above still does the heavy lifting). Turn on **Layout… → Performance → GPU
+rendering** and restart to let GTK draw with OpenGL/Vulkan instead. Setting the `GSK_RENDERER` environment variable
+yourself overrides this setting.
 
 ## Install on Fedora
 

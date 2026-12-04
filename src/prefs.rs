@@ -40,6 +40,9 @@ pub struct Layout {
     pub show_fps: bool,
     /// Cap the canvas at 30 fps and skip background pre-rendering.
     pub power_saver: bool,
+    /// Draw the window with the GPU (GTK's GL/Vulkan renderer). Off = software rendering
+    /// with Cairo, which works everywhere. Applied at startup.
+    pub gpu_rendering: bool,
 }
 
 impl Default for Layout {
@@ -57,6 +60,7 @@ impl Default for Layout {
             show_minimap: true,
             show_fps: false,
             power_saver: true,
+            gpu_rendering: false,
         }
     }
 }
@@ -138,5 +142,6 @@ mod tests {
         // Missing fields fall back to defaults (forward/backward compatible files).
         let p: Layout = serde_json::from_str(r#"{"toolbar_bottom":true}"#).unwrap();
         assert!(p.toolbar_bottom && p.show_palette && p.props == PropsPos::Floating);
+        assert!(!p.gpu_rendering && p.power_saver);
     }
 }

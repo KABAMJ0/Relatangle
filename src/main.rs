@@ -80,6 +80,12 @@ fn main() -> glib::ExitCode {
         };
     }
 
+    // GPU rendering is opt-in (Layout settings): unless it is enabled, or the user picked a
+    // renderer with GSK_RENDERER themselves, GTK draws in software with Cairo.
+    if !prefs::Layout::load().gpu_rendering && std::env::var_os("GSK_RENDERER").is_none() {
+        std::env::set_var("GSK_RENDERER", "cairo");
+    }
+
     let app = adw::Application::builder()
         .application_id(ui::APP_ID)
         .flags(gio::ApplicationFlags::HANDLES_OPEN)
