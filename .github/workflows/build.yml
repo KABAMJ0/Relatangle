@@ -6,6 +6,11 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      release:
+        description: "Publish the Windows zip to the release for the current Cargo.toml version"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -33,3 +38,46 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: rpmbuild/RPMS/**/*.rpm
+
+  windows-zip:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: zip
+          pacboy: >-
+            toolchain:p rust:p pkgconf:p gtk4:p libadwaita:p librsvg:p adwaita-icon-theme:p
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: windows-cargo-${{ hashFiles('Cargo.lock') }}
+      - name: Build
+        run: cargo build --release --locked
+      - name: Bundle
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          packaging/windows/bundle.sh /ucrt64 target/release/relatangle.exe dist/Relatangle
+          cp packaging/windows/README.txt dist/Relatangle/README.txt
+          (cd dist && zip -qr9 "Relatangle-$VERSION-windows-x64.zip" Relatangle)
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relatangle-windows
+          path: dist/*.zip
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', env.VERSION) }}
+          name: Relatangle ${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
+          files: dist/*.zip
