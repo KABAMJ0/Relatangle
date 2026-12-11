@@ -1123,35 +1123,162 @@ pub fn clip(n: &Node, to: Pt) -> Pt {
     pt(c.x + dx * k, c.y + dy * k)
 }
 
+/// Is `p` inside the outline of `n`?
+fn inside(n: &Node, p: Pt) -> bool {
+    let (dx, dy) = ((p.x - n.cx()) / (n.w / 2.0), (p.y - n.cy()) / (n.h / 2.0));
+    match n.kind.shape() {
+        Shape::Rect => dx.abs() <= 1.0 && dy.abs() <= 1.0,
+        Shape::Ellipse | Shape::Circle => dx * dx + dy * dy <= 1.0,
+        Shape::Diamond => dx.abs() + dy.abs() <= 1.0,
+    }
+}
+
+/// Point where a ray from `o` (inside `n`) in direction `u` leaves the outline of `n`.
+fn exit(n: &Node, o: Pt, u: (f64, f64)) -> Pt {
+    let (mut lo, mut hi) = (0.0, n.w + n.h);
+    for _ in 0..24 {
+        let m = (lo + hi) / 2.0;
+        if inside(n, pt(o.x + u.0 * m, o.y + u.1 * m)) {
+            lo = m;
+        } else {
+            hi = m;
+        }
+    }
+    pt(o.x + u.0 * lo, o.y + u.1 * lo)
+}
+
 /// Is `v` inside both spans [a0, a0+al] and [b0, b0+bl]?
 fn overlap(a0: f64, al: f64, b0: f64, bl: f64, v: f64) -> bool {
     v > a0 + 2.0 && v < a0 + al - 2.0 && v > b0 + 2.0 && v < b0 + bl - 2.0
 }
 
-fn ortho(a: &Node, b: &Node) -> Vec<Pt> {
-    let (ca, cb) = (pt(a.cx(), a.cy()), pt(b.cx(), b.cy()));
-    let (dx, dy) = (cb.x - ca.x, cb.y - ca.y);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Side {
+    L,
+    R,
+    T,
+    B,
+}
+
+/// Which side of `a` and of `b` an orthogonal connector between them leaves and enters.
+fn ortho_sides(a: &Node, b: &Node) -> (Side, Side) {
+    let (dx, dy) = (b.cx() - a.cx(), b.cy() - a.cy());
     let gx = dx.abs() - (a.w + b.w) / 2.0;
     let gy = dy.abs() - (a.h + b.h) / 2.0;
     if gx >= gy {
-        let p1 = pt(if dx > 0.0 { a.x + a.w } else { a.x }, ca.y);
-        let p2 = pt(if dx > 0.0 { b.x } else { b.x + b.w }, cb.y);
+        if dx > 0.0 { (Side::R, Side::L) } else { (Side::L, Side::R) }
+    } else if dy > 0.0 {
+        (Side::B, Side::T)
+    } else {
+        (Side::T, Side::B)
+    }
+}
+
+/// Edges that are routed between two distinct nodes (not sequence messages, not self loops).
+fn routed<'a>(d: &Diagram, e: &Edge, map: &HashMap<u64, &'a Node>) -> Option<(&'a Node, &'a Node)> {
+    if e.from == e.to || (d.dtype == DT::Sequence && e.kind.is_message()) {
+        return None;
+    }
+    Some((*map.get(&e.from)?, *map.get(&e.to)?))
+}
+
+/// Generalization and realization arrows into the same parent are drawn as one tree,
+/// sharing a single arrowhead (UML convention).
+fn tree_into(e: &Edge, n: u64) -> bool {
+    e.to == n && matches!(e.kind, EK::Generalization | EK::Realization)
+}
+
+/// Port of the end of edge `eid` on `side` of node `n`, so that several orthogonal
+/// connectors on the same side of a box are spread out instead of meeting in one point.
+/// Returns (offset along the side, distance of the slot from the middle, number of slots).
+fn port_offset(d: &Diagram, map: &HashMap<u64, &Node>, n: &Node, side: Side, eid: u64) -> (f64, f64, usize) {
+    if n.kind.shape() != Shape::Rect {
+        return (0.0, 0.0, 1);
+    }
+    const TREE: u64 = u64::MAX;
+    let horiz = matches!(side, Side::L | Side::R);
+    let mut slots: Vec<(f64, u64)> = Vec::new();
+    let mut me = eid;
+    for e in d.edges.iter().filter(|e| e.ortho && (e.from == n.id || e.to == n.id)) {
+        let Some((a, b)) = routed(d, e, map) else { continue };
+        let (sa, sb) = ortho_sides(a, b);
+        let (s, other) = if e.from == n.id { (sa, b) } else { (sb, a) };
+        if s != side {
+            continue;
+        }
+        if tree_into(e, n.id) {
+            if e.id == eid {
+                me = TREE;
+            }
+            if !slots.iter().any(|x| x.1 == TREE) {
+                slots.push((if horiz { n.cy() } else { n.cx() }, TREE));
+            }
+        } else {
+            slots.push((if horiz { other.cy() } else { other.cx() }, e.id));
+        }
+    }
+    let cnt = slots.len();
+    if cnt < 2 {
+        return (0.0, 0.0, cnt.max(1));
+    }
+    slots.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal).then(x.1.cmp(&y.1)));
+    let rel = slots.iter().position(|x| x.1 == me).unwrap_or(0) as f64 - (cnt as f64 - 1.0) / 2.0;
+    let len = if horiz { n.h } else { n.w };
+    let gap = (len / (cnt as f64 + 1.0)).min(24.0);
+    ((rel * gap).round(), rel.abs(), cnt)
+}
+
+fn ortho(d: &Diagram, map: &HashMap<u64, &Node>, e: &Edge, a: &Node, b: &Node) -> Vec<Pt> {
+    let (sa, sb) = ortho_sides(a, b);
+    let (oa, ra, na) = port_offset(d, map, a, sa, e.id);
+    let (ob, rb, nb) = port_offset(d, map, b, sb, e.id);
+    // Stagger the bend of spread connectors: outer ones bend closer to the shared box,
+    // so their middle segments don't run on top of each other or cross.
+    let stagger = |from: f64, to: f64| {
+        let mid = (from + to) / 2.0;
+        let (r, toward) = if nb > na || (nb == na && rb >= ra) { (rb, to) } else { (ra, from) };
+        let room = (toward - mid).abs() * 0.7;
+        (mid + (toward - mid).signum() * (r * 12.0).min(room)).round()
+    };
+    let (ca, cb) = (pt(a.cx(), a.cy()), pt(b.cx(), b.cy()));
+    if matches!(sa, Side::L | Side::R) {
+        let p1 = pt(if sa == Side::R { a.x + a.w } else { a.x }, ca.y + oa);
+        let p2 = pt(if sb == Side::L { b.x } else { b.x + b.w }, cb.y + ob);
         if (p1.y - p2.y).abs() < 14.0 && overlap(a.y, a.h, b.y, b.h, (p1.y + p2.y) / 2.0) {
             let y = (p1.y + p2.y) / 2.0;
             return vec![pt(p1.x, y), pt(p2.x, y)];
         }
-        let mx = ((p1.x + p2.x) / 2.0).round();
+        let mx = stagger(p1.x, p2.x);
         vec![p1, pt(mx, p1.y), pt(mx, p2.y), p2]
     } else {
-        let p1 = pt(ca.x, if dy > 0.0 { a.y + a.h } else { a.y });
-        let p2 = pt(cb.x, if dy > 0.0 { b.y } else { b.y + b.h });
+        let p1 = pt(ca.x + oa, if sa == Side::B { a.y + a.h } else { a.y });
+        let p2 = pt(cb.x + ob, if sb == Side::T { b.y } else { b.y + b.h });
         if (p1.x - p2.x).abs() < 14.0 && overlap(a.x, a.w, b.x, b.w, (p1.x + p2.x) / 2.0) {
             let x = (p1.x + p2.x) / 2.0;
             return vec![pt(x, p1.y), pt(x, p2.y)];
         }
-        let my = ((p1.y + p2.y) / 2.0).round();
+        let my = stagger(p1.y, p2.y);
         vec![p1, pt(p1.x, my), pt(p2.x, my), p2]
     }
+}
+
+/// Sideways offset for straight edges that connect the same two nodes, so they don't overlap.
+fn parallel_offset(d: &Diagram, map: &HashMap<u64, &Node>, e: &Edge) -> f64 {
+    let mut ids: Vec<u64> = d
+        .edges
+        .iter()
+        .filter(|o| !o.ortho && ((o.from == e.from && o.to == e.to) || (o.from == e.to && o.to == e.from)))
+        .filter(|o| routed(d, o, map).is_some())
+        .map(|o| o.id)
+        .collect();
+    if ids.len() < 2 {
+        return 0.0;
+    }
+    ids.sort_unstable();
+    let i = ids.iter().position(|&x| x == e.id).unwrap_or(0) as f64;
+    let off = (i - (ids.len() as f64 - 1.0) / 2.0) * 26.0;
+    // measure in the direction lower id -> higher id so reversed edges get consistent sides
+    if e.from < e.to { off } else { -off }
 }
 
 /// Horizontal offset of an activation bar on a lifeline at height y.
@@ -1193,10 +1320,20 @@ pub fn edge_points(d: &Diagram, e: &Edge, map: &HashMap<u64, &Node>) -> Option<V
         ]);
     }
     if e.ortho {
-        return Some(ortho(a, b));
+        return Some(ortho(d, map, e, a, b));
     }
     let (ca, cb) = (pt(a.cx(), a.cy()), pt(b.cx(), b.cy()));
-    Some(vec![clip(a, cb), clip(b, ca)])
+    let off = parallel_offset(d, map, e);
+    if off == 0.0 {
+        return Some(vec![clip(a, cb), clip(b, ca)]);
+    }
+    // shift the whole line sideways, then cut it at both outlines
+    let (ux, uy) = unit(ca, cb);
+    let lim = |n: &Node| off.abs().min(0.4 * n.w.min(n.h)) * off.signum();
+    let (oa, ob) = (lim(a), lim(b));
+    let sa = pt(ca.x - uy * oa, ca.y + ux * oa);
+    let sb = pt(cb.x - uy * ob, cb.y + ux * ob);
+    Some(vec![exit(a, sa, unit(sa, sb)), exit(b, sb, unit(sb, sa))])
 }
 
 fn unit(a: Pt, b: Pt) -> (f64, f64) {

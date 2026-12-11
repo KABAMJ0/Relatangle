@@ -4531,13 +4531,29 @@ fn item_map(d: &Diagram, ex_nodes: &HashSet<u64>, ex_edges: &HashSet<u64>) -> (H
         render::hash_node(&mut h, n);
         items.insert((true, n.id), (h.finish(), render::node_extent(n)));
     }
+    let mut adj: HashMap<u64, Vec<&Edge>> = HashMap::new();
+    for e in &d.edges {
+        adj.entry(e.from).or_default().push(e);
+        if e.to != e.from {
+            adj.entry(e.to).or_default().push(e);
+        }
+    }
     for e in d.edges.iter().filter(|e| !ex_edges.contains(&e.id)) {
-        // an edge's route and label depend on both ends
+        // an edge's route and label depend on both ends, and on the other edges at those ends
+        // (they share the side of a box or run in parallel)
         let mut h = render::Fx::default();
         render::hash_edge(&mut h, e);
         for id in [e.from, e.to] {
             if let Some(n) = map.get(&id) {
                 render::hash_node(&mut h, n);
+            }
+            for o in adj.get(&id).map(|v| v.as_slice()).unwrap_or(&[]) {
+                render::hash_edge(&mut h, o);
+                for oid in [o.from, o.to] {
+                    if let Some(n) = map.get(&oid) {
+                        render::hash_node(&mut h, n);
+                    }
+                }
             }
         }
         h.write_u64(act);
